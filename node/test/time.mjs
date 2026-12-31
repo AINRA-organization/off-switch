@@ -10,7 +10,7 @@ import { check, init } from "../off-switch.mjs";
 
 const dir = fs.mkdtempSync(path.join(tmpdir(), "off-switch-time-"));
 const home = path.join(dir, "home");
-init({ home });
+await init({ home });
 const env = { ...process.env, OFF_SWITCH_HOME: home };
 const cli = path.join(import.meta.dirname, "..", "off-switch.mjs");
 

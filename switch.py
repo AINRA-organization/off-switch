@@ -12,13 +12,16 @@ phone. Inside a round, "off" beats "on", whenever either was signed.
 from __future__ import annotations
 
 import base64
+import contextlib
 import hashlib
+import http.client
 import itertools
 import json
 import math
 import os
 import re
 import shutil
+import socket
 import stat
 import threading
 import time
@@ -36,9 +39,9 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey,
 MAX_AGE = 30  # seconds a copy from the web is used before it is fetched again
 GRACE = 300  # seconds the last good reading still counts when nothing can be read
 RETRY = 10  # seconds between two attempts while the address doesn't answer
-TIMEOUT = 4  # seconds the whole fetch may take
+TIMEOUT = 4  # seconds the whole fetch may take, then its connection is closed
 OFF_WAIT = 1  # seconds for the first try to find a new "on" after an "off"; a second try gets the whole TIMEOUT
-HANGING = 8  # connections that may hang at the same time
+HANGING = 8  # attempts to read that may hang where nothing can end them: in a name lookup, or on a dead network disk
 LIMIT = 65536  # bytes; a switch file has about 400
 
 _writes = itertools.count()
@@ -131,12 +134,85 @@ class _Stay(urllib.request.HTTPRedirectHandler):
         raise OSError("it sends us on to another address, and we don't go")
 
 
+class _Line:
+    """The connection of one fetch. It is closed when the time is over, whatever the other side still sends.
+
+    A socket's own timeout is for one byte, so an address that sends a little every second would hold it for ever."""
+
+    def __init__(self):
+        self.end = time.monotonic() + TIMEOUT
+        self.ends: list[socket.socket] = []
+        self.lock = threading.Lock()
+        self.clock = threading.Timer(TIMEOUT, self.close)
+        self.clock.daemon = True
+
+    def __enter__(self):
+        self.clock.start()
+        return self
+
+    def __exit__(self, *a):
+        self.clock.cancel()
+        self.close()
+
+    def dial(self, address, *a) -> socket.socket:
+        """In place of socket.create_connection, which would give every address behind a name the whole time."""
+        error: OSError = TimeoutError("it is too slow")
+        for family, kind, proto, _, place in socket.getaddrinfo(*address, type=socket.SOCK_STREAM):
+            sock = socket.socket(family, kind, proto)
+            try:
+                sock.settimeout(max(self.end - time.monotonic(), 0.001))
+                sock.connect(place)
+                with self.lock:
+                    if time.monotonic() >= self.end:
+                        raise TimeoutError("it is too slow")
+                    self.ends.append(sock.dup())  # TLS takes the first one over, and this one still ends both
+                return sock
+            except OSError as e:
+                sock.close()
+                error = e
+        raise error
+
+    def close(self) -> None:
+        with self.lock:
+            while self.ends:
+                with self.ends.pop() as sock, contextlib.suppress(OSError):
+                    sock.shutdown(socket.SHUT_RDWR)
+
+
+class _Timed:
+    line: _Line
+
+    def do_open(self, http_class, req, **more):
+        def make(*a, **kw) -> http.client.HTTPConnection:
+            connection = http_class(*a, **kw)
+            connection._create_connection = self.line.dial
+            return connection
+
+        return super().do_open(make, req, **more)
+
+
+class _Http(_Timed, urllib.request.HTTPHandler):
+    pass
+
+
+class _Https(_Timed, urllib.request.HTTPSHandler):
+    pass
+
+
 def _read_web(source: str) -> str:
+    with _Line() as line:
+        return _fetch(source, line)
+
+
+def _fetch(source: str, line: _Line) -> str:
     ask = urllib.request.Request(source, headers={
         "Accept": "application/statuslist+jwt, */*;q=0.1", "Accept-Encoding": "identity", "Cache-Control": "no-cache",
         "User-Agent": "off-switch"})
     local = urlsplit(source).scheme == "http"  # only this computer, see _may_fetch: no proxy has to know
-    opener = urllib.request.build_opener(_Stay, *([urllib.request.ProxyHandler({})] if local else []))
+    ways = _Http(), _Https()
+    for way in ways:
+        way.line = line
+    opener = urllib.request.build_opener(_Stay, *ways, *([urllib.request.ProxyHandler({})] if local else []))
     try:
         answer = opener.open(ask, timeout=TIMEOUT)
     except urllib.error.HTTPError as e:
@@ -159,23 +235,23 @@ def _read_web(source: str) -> str:
 
 # Agents share the question that is open for an address. One that hangs is left alone, and the next check asks again.
 _asking: dict[str, tuple[Future, float]] = {}
-_open_questions: set[Future] = set()
+_open_questions: dict[Future, float] = {}
 _lock = threading.Lock()
 
 
 def _read(source: str, wait: float) -> str:
-    """Read the place, and be back after ``wait`` seconds whatever it does. A socket's own timeout is for one byte."""
+    """Read the place, and be back after ``wait`` seconds whatever it does."""
     web = is_web(source)
     with _lock:
         answer, start = _asking.get(source, (None, 0)) if web else (None, 0)
         if answer is None or time.monotonic() - start > TIMEOUT:
-            if len(_open_questions) >= HANGING:
-                raise OSError("too many connections hang")
             answer, start = Future(), time.monotonic()
+            if sum(start - t > TIMEOUT for t in _open_questions.values()) >= HANGING:
+                raise OSError("too many attempts to read it hang")
             threading.Thread(target=_work, args=(source, web, answer, start), name="off-switch", daemon=True).start()
+            _open_questions[answer] = start
             if web:
                 _asking[source] = answer, start
-                _open_questions.add(answer)
     try:
         return answer.result(wait)
     except TimeoutError as e:
@@ -188,13 +264,12 @@ def _work(source: str, web: bool, answer: Future, start: float) -> None:
         text = _read_web(source) if web else _read_disk(source)
     except Exception as e:
         error = e
-    if web:
-        with _lock:
-            _open_questions.discard(answer)
-            if _asking.get(source) == (answer, start):
-                del _asking[source]
-        if time.monotonic() - start > TIMEOUT:
-            error = OSError("it is too slow")  # what it said is old by now
+    with _lock:
+        _open_questions.pop(answer, None)
+        if _asking.get(source) == (answer, start):
+            del _asking[source]
+    if web and time.monotonic() - start > TIMEOUT:
+        error = OSError("it is too slow")  # what it said is old by now, or only half of it
     if error:
         answer.set_exception(error)
     else:
@@ -249,14 +324,14 @@ def _switch_of(head: str, body: str) -> tuple[Seen, object, float | None]:
     raise ValueError("the file there is signed, but it is not a switch")
 
 
-def _open(text: str, cfg: dict, now: float) -> Seen:
-    """What a file says that this key signed for this switch. Anything else raises."""
+def _open(text: str, cfg: dict, now: float) -> tuple[Seen, float | None]:
+    """What a file says that this key signed for this switch, and when it ends. Anything else raises."""
     it, sub, exp = _switch_of(*_signed_parts(text, cfg["key"]))
     if sub != _name_of(cfg["source"], cfg["key"]):
         raise ValueError(f"the file there belongs to another switch: {sub}")
     if not it.off and exp is not None and not now < exp:
         raise ValueError(f'the "on" ran out at {_when(exp)}')
-    return it
+    return it, exp
 
 
 # What this computer has seen is a folder of empty files, "3-on" or "3-off". They are only ever added, so checks that
@@ -270,12 +345,14 @@ def _remember(home: Path, it: Seen) -> None:
     os.close(os.open(home / "seen" / it.name, os.O_WRONLY | os.O_CREAT, 0o600))
 
 
+NO_SWITCH = "there is no switch in {} yet, its owner makes one with: hermes off-switch init"
+
+
 def _decide(home: Path, now: float, fresh: bool) -> Verdict:
     try:
         cfg = json.loads((home / "config.json").read_text(encoding="utf-8"))
     except FileNotFoundError:
-        return Verdict(False, "no-switch", f"there is no switch in {home} yet, its owner makes one with: "
-                       "hermes off-switch init")
+        return Verdict(False, "no-switch", NO_SWITCH.format(home))
     source = cfg["source"]
     try:
         last = json.loads((home / "cache.json").read_text(encoding="utf-8"))
@@ -305,7 +382,7 @@ def _decide(home: Path, now: float, fresh: bool) -> Verdict:
     if "wrong" in last:
         return Verdict(False, "not-valid", last["wrong"])
     try:
-        it = _open(last["text"], cfg, now)
+        it, end = _open(last["text"], cfg, now)
     except ValueError as e:
         return Verdict(False, "not-valid", str(e))
     before = _last_seen(home)
@@ -320,7 +397,8 @@ def _decide(home: Path, now: float, fresh: bool) -> Verdict:
         return Verdict(False, "older", f'{switched_off(before)}, and the "on" at {source} is older than that'
                        if before.off else f'the "on" at {source} is of round {it.round}, and this computer has already '
                        f"seen round {before.round}")
-    return Verdict(True, "on", f"on, round {it.round}, read {round(now - at)} s ago")
+    until = f" until {_when(end)}" if end else ""
+    return Verdict(True, "on", f"on{until}, round {it.round}, read {round(now - at)} s ago")
 
 
 def check(home: Path | None = None, now: float | None = None, fresh: bool = False) -> Verdict:
@@ -345,7 +423,9 @@ def _is_switch(text: str) -> bool:
 
 
 def _new_place(home: Path, where: str) -> str:
-    """A place that we may write to: no file there yet, an empty one, or a switch. Nobody's other file gets lost."""
+    """A place that we may write to: no file there yet, an empty one, or a switch. Nobody's other file gets lost.
+
+    Whose switch it is, `_leave_others` asks."""
     file = _place(where)
     if is_web(file):
         return file
@@ -353,7 +433,7 @@ def _new_place(home: Path, where: str) -> str:
     if own in real.parents and real != own / "switch.jwt":
         raise ValueError(f"{file} is in the switch's own folder")
     if not os.path.isdir(os.path.dirname(file)):
-        raise ValueError(f"there is no folder {os.path.dirname(file)}")
+        raise ValueError(f"there is no folder {os.path.dirname(file)} (a web address starts with https://)")
     if not os.path.lexists(file):
         return file
     if not os.path.exists(file):
@@ -365,6 +445,24 @@ def _new_place(home: Path, where: str) -> str:
     if text and not _is_switch(text):
         raise ValueError(f"{file} is another file, and it would be lost")
     return file
+
+
+def _leave_others(source: str, x: str | None = None) -> None:
+    """One switch has one owner. A second one would write over the first, and every computer that obeys the first would
+    stop, until its owner writes over the second. Most often it is the same person at their other computer."""
+    try:
+        text = _read(source, TIMEOUT)
+    except Exception:  # nothing lies there yet, or nothing that can be read
+        return
+    if not _is_switch(text):
+        return
+    try:
+        _signed_parts(text, x or "")
+    except ValueError:
+        raise ValueError(
+            f"{source} is already a switch, and its key is not on this computer. To obey it here, run the `follow` "
+            "line that `hermes off-switch status` prints on the computer with the key. If nobody needs that switch any "
+            "more, delete the file there first") from None
 
 
 def _place(where: str) -> str:
@@ -386,10 +484,27 @@ def sign_file(key: dict, sub: str, rnd: int, off: bool, exp: int | None = None) 
     return f"{body}.{_b64(signature)}\n"
 
 
+def config(home: Path) -> dict:
+    try:
+        return json.loads((home / "config.json").read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        raise ValueError(NO_SWITCH.format(home)) from None
+
+
+def has_key(home: Path) -> bool:
+    return (home / "key.json").exists()
+
+
 def _owner_files(home: Path) -> tuple[dict, dict]:
-    if not (home / "key.json").exists():
-        raise ValueError(f"the owner's key is not on this computer ({home / 'key.json'})")
-    return tuple(json.loads((home / n).read_text(encoding="utf-8")) for n in ("key.json", "config.json"))
+    cfg = config(home)
+    if not has_key(home):
+        raise ValueError("only the computer with the owner's key can do this, and the key is not here "
+                         f"({home / 'key.json'}). If it is lost: {AGAIN.format(home)}")
+    return json.loads((home / "key.json").read_text(encoding="utf-8")), cfg
+
+
+AGAIN = ("delete the folder {}. The agents here then stay stopped until you have run `init` or `follow`. `init` makes "
+         "a new key and a new switch, which your other computers have to `follow`")
 
 
 def target(home: Path, cfg: dict) -> Path:
@@ -428,9 +543,12 @@ def _leave(home: Path, cfg: dict) -> None:
 
 
 def init(home: Path, where: str | None = None) -> dict:
-    if (home / "key.json").exists() or (home / "config.json").exists():
-        raise ValueError(f"there is already a switch in {home}")
+    if has_key(home) or (home / "config.json").exists():
+        raise ValueError(f"there is already a switch in {home}, see `hermes off-switch status`. "
+                         f"To begin again: {AGAIN.format(home)}")
     source = _new_place(home, where) if where else str(home / "switch.jwt")
+    if where:
+        _leave_others(source)
     _make_folder(home)
     private = Ed25519PrivateKey.generate()
     key = {"crv": "Ed25519", "d": _b64(private.private_bytes_raw()),
@@ -442,6 +560,8 @@ def init(home: Path, where: str | None = None) -> dict:
 def on(home: Path, where: str | None = None, seconds: int | None = None, forget_old: bool = False) -> dict:
     key, cfg = _owner_files(home)
     source = _new_place(home, where) if where else cfg["source"]
+    if where or not is_web(source):
+        _leave_others(source, key["x"])
     if source != cfg["source"] and not forget_old:
         _leave(home, cfg)
     rnd = max(cfg["round"], _last_seen(home).round) + 1
@@ -449,16 +569,31 @@ def on(home: Path, where: str | None = None, seconds: int | None = None, forget_
     return _new_round(home, key, source, rnd, exp)
 
 
-def off(home: Path) -> dict:
-    _, cfg = _owner_files(home)
-    _remember(home, Seen(cfg["round"], True))  # this computer stops now, also before the file is uploaded
-    _put(target(home, cfg), (home / "off.jwt").read_text(encoding="utf-8"), 0o644)
-    return cfg
+def off(home: Path) -> tuple[dict, str | None]:
+    """Stop, with whatever is left to do it with. The answer's second part says why only this computer was reached.
+
+    It needs no key, because the "off" of a round is signed when the round begins. A computer that only follows has no
+    such file, and stops itself."""
+    cfg = config(home)
+    _make_folder(home)
+    _remember(home, Seen(max(cfg["round"], _last_seen(home).round), True))  # before the upload, and first of all
+    try:
+        if has_key(home) and not (home / "off.jwt").exists():
+            key, _ = _owner_files(home)
+            _put(home / "off.jwt", sign_file(key, _name_of(cfg["source"], key["x"]), cfg["round"], True), 0o644)
+        _put(target(home, cfg), (home / "off.jwt").read_text(encoding="utf-8"), 0o644)
+    except FileNotFoundError as e:
+        if not (home / "off.jwt").exists():
+            return cfg, 'the "off" file for the others is on the computer with the key'
+        return cfg, f"{cfg['source']} can't be written ({e.strerror})"
+    except (OSError, ValueError) as e:
+        return cfg, f"{cfg['source']} can't be written ({e})"
+    return cfg, None
 
 
 def follow(home: Path, where: str, key: str, rnd: int = 1) -> dict:
-    if (home / "key.json").exists():
-        raise ValueError("this computer has the owner's key, it doesn't need to follow")
+    if has_key(home):
+        raise ValueError(f"this computer has a switch of its own. To obey another one instead: {AGAIN.format(home)}")
     try:
         good = len(_unb64(key)) == 32
     except ValueError:
@@ -473,7 +608,8 @@ def follow(home: Path, where: str, key: str, rnd: int = 1) -> dict:
     except OSError:
         same = True
     if not same:
-        shutil.rmtree(home / "seen", ignore_errors=True)  # another owner's rounds
+        shutil.rmtree(home / "seen", ignore_errors=True)  # another owner's rounds, and their "off"
+        (home / "off.jwt").unlink(missing_ok=True)
     _make_folder(home)
     _put(home / "config.json", json.dumps(cfg))
     if rnd > _last_seen(home).round:
@@ -496,26 +632,31 @@ def _note(home: Path, agent_home: Path) -> Path:
     return home / "agents" / hashlib.sha256(os.path.realpath(agent_home).encode()).hexdigest()[:16]
 
 
-def asked(home: Path, agent_home: Path) -> None:
+def asked(home: Path, agent_home: Path, verdict: Verdict) -> None:
+    """Note that this agent asked, and which "off" it was refused for. No clock says whether that was after the off."""
     if (home / "config.json").exists():
         (home / "agents").mkdir(mode=0o700, exist_ok=True)
-        _note(home, agent_home).touch(mode=0o600)
+        _put(_note(home, agent_home), "" if verdict.go else _last_seen(home).name)
 
 
-def last_asked(home: Path, agent_home: Path) -> float | None:
+def last_asked(home: Path, agent_home: Path) -> tuple[float | None, bool]:
+    """When this agent asked last, and whether it was refused for the "off" that counts now."""
     try:
-        return _note(home, agent_home).stat().st_mtime
+        note, it = _note(home, agent_home), _last_seen(home)
+        return note.stat().st_mtime, it.off and note.read_text(encoding="utf-8") == it.name
     except OSError:
-        return None
+        return None, False
 
 
-def off_since(home: Path) -> float | None:
-    """When this computer first saw the "off" that counts now."""
-    it = _last_seen(home)
-    return (home / "seen" / it.name).stat().st_mtime if it.off else None
+def is_off(home: Path) -> bool:
+    """Is an "off" the newest thing that this computer has seen?"""
+    try:
+        return _last_seen(home).off
+    except FileNotFoundError:
+        return False
 
 
-def describe(name: str, has_plugin: bool | None, asked_at: float | None, off_at: float | None) -> str:
+def describe(name: str, has_plugin: bool | None, asked_at: float | None, refused: bool, off: bool) -> str:
     """What is known of one agent, in one line."""
     last = "it has never asked the switch" if asked_at is None else f"it last asked the switch {_when(asked_at)}"
     if has_plugin is False:
@@ -523,7 +664,7 @@ def describe(name: str, has_plugin: bool | None, asked_at: float | None, off_at:
     if has_plugin is None:
         return f"  {name}: UNKNOWN, its config can't be read ({last})"
     if asked_at is None:
-        return f"  {name}: UNKNOWN, it has the plugin but {last}. Restart it if it was running before"
-    if off_at is not None and asked_at >= off_at:
+        return f"  {name}: UNKNOWN, it has the plugin but {last}. If it is at work and this stays, restart it"
+    if refused:
         return f"  {name}: has the plugin, it has asked since the off and was refused"
-    return f"  {name}: has the plugin, {last}" + (", not since the off" if off_at is not None else "")
+    return f"  {name}: has the plugin, {last}" + (", not since the off" if off else "")

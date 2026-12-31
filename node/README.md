@@ -23,6 +23,7 @@ commands in this folder.
 - An action that has already started runs to its end. A refused agent may ask the model again until its turn ends, and
   that costs money.
 - A phone can switch it off, once you have set up a place for it (below). Switching on takes the computer with the key.
+- A file on a network disk that hangs holds the tool up for as long as the disk hangs. The action doesn't run.
 - It guards the actions your tool asks it about, and no tool asks about all of them, see below.
 
 Nothing is sent to us. There is no account and no server of ours, and your key stays in `~/.off-switch`.
@@ -66,8 +67,12 @@ To let the agent work again, run `on` at the computer with the key, upload the n
 that nobody changes any more. We can't write to an old web address, so there the command wants to see your "off"
 first, or `--forget-old` if nobody else reads it.
 
-**On other computers**, `on` prints a line that starts with `off-switch follow`. Run it there. The key isn't copied,
-so those computers can obey the switch and can't turn it on.
+**On other computers**, run `follow`, not `init`. `status`, on the computer with the key, prints the whole line. The key
+isn't copied, so those computers can obey the switch and can't turn it on. An `off` typed on one of them stops only the
+agents there, until your next `on`. If you type `init` there by mistake, with the same file or address, it is refused.
+
+**If you lose the key**, `off` still works on the computer that had it, and `on` doesn't. Delete `~/.off-switch` and the
+file at the shared place, then start again with `init`.
 
 **How fast it is.** A file on the same computer counts for the very next action. A web address is asked at most every
 30 seconds, so an "off" takes up to 30 seconds, plus the time your web host shows an old copy. For files on GitHub
@@ -80,7 +85,8 @@ that can be five minutes more. A check takes less than a millisecond inside open
 - What lies there isn't signed with your key, or it is for another switch. A photo or a folder is such a case. This
   stops at once.
 - The file is an "on" from before the last file this computer saw.
-- Nothing could be read for five minutes, or never.
+- Nothing could be read for five minutes, or never. An address that hangs is given up after four seconds, and that
+  counts as not read.
 - The "on" had an end (`on --for 8h`) and the time is over.
 - The check itself fails, for example because its folder is gone.
 

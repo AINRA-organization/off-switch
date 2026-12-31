@@ -5,11 +5,13 @@ Run it with the Python of a Hermes installation: python3 -m unittest tests/herme
 
 import importlib.util
 import os
+import shutil
 import sys
 import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
+from unittest import mock
 
 PLUGIN = Path(os.environ.get("OFF_SWITCH_HERMES", Path(__file__).resolve().parent.parent))
 try:
@@ -28,7 +30,8 @@ class Gates(unittest.TestCase):
     def setUp(self):
         folder = tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)
-        os.environ["OFF_SWITCH_HOME"] = str(Path(folder.name) / "home")
+        self.home = Path(folder.name)
+        self.enterContext(mock.patch.dict(os.environ, HOME=folder.name, USERPROFILE=folder.name))
         self.host = self.enterContext(TestHost(plugin.plugin, services=FakeServices(session_id="s")))
 
     def ask(self):
@@ -56,10 +59,46 @@ class Gates(unittest.TestCase):
         self.assertEqual(self.host.run_command("off-switch status").status, 0)
         self.assertEqual(self.host.run_command("off-switch init").status, 1)
 
+    def test_commands_and_agents_read_the_same_folder(self):
+        # Hermes' background process has started long ago, without the variable that this terminal has.
+        self.host.run_command("off-switch init")
+        with mock.patch.dict(os.environ, OFF_SWITCH_HOME=str(self.home / "elsewhere")):
+            self.assertEqual(self.host.run_command("off-switch off").status, 0)
+        self.assertIsNotNone(self.ask()[0], "off was typed, and the action goes through")
+
+    def test_what_the_owner_reads(self):
+        def said(command, *args):
+            answer = self.host.run_command(f"off-switch {command}".strip(), list(args))
+            return answer.status, answer.text
+
+        shared, own = self.home / "shared.jwt", self.home / ".off-switch"
+        self.assertRegex(said("off")[1], "no switch in .* yet.*hermes off-switch init")
+        said("init")
+        self.assertNotIn("old place", said("on", "--at", str(shared))[1])  # nobody else has read the first one
+        follow = f"  hermes off-switch follow {shared} "
+        self.assertIn(follow, said("status")[1])
+        self.assertIn("The old place says off now", said("on", "--at", str(self.home / "b.jwt"))[1])
+        self.assertNotIn("old place", said("on", "--at", str(self.home / "b.jwt"))[1])
+        said("on", "--at", str(shared))
+        line = next(x for x in said("status")[1].splitlines() if x.startswith(follow))
+        (own / "key.json").unlink()
+        self.assertRegex(said("status")[1], "The key is gone .*`off` still works")
+        self.assertEqual(said("off")[0], 0)
+        shutil.move(own, self.home / "first-computer")
+        status, text = said("init", str(shared))
+        self.assertEqual(status, 1)
+        self.assertRegex(text, "already a switch.*`follow`")
+        said("follow", *line.split()[3:])
+        self.assertIn("the key is on another computer", said("")[1])
+        status, text = said("off")
+        self.assertEqual(status, 1)
+        self.assertRegex(text, "(?s)Off on this computer only.*Other computers .* go on")
+        shutil.rmtree(own / "seen")
+        self.assertRegex(said("status")[1], "^stop: ")
 
     def test_status_and_off_name_an_agent_that_lost_the_plugin(self):
         # Two agents as they lie on a disk: the root and profiles/w9.
-        root = Path(os.environ["OFF_SWITCH_HOME"]).parent / "hermes"
+        root = self.home / "hermes"
         w9 = root / "profiles" / "w9"
         services = SimpleNamespace(profile_home=str(root), profiles=SimpleNamespace(names=("default", "w9"),
                                                                                    active="default"))

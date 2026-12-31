@@ -130,12 +130,12 @@ function switchOf(head, body) {
   throw new Error(NOT_A_SWITCH);
 }
 
-/** What a file says that this key signed for this switch. Anything else throws. */
+/** What a file says that this key signed for this switch, and when it ends. Anything else throws. */
 function open(text, cfg, now) {
   const { round, off, sub, exp } = switchOf(...signedParts(text, cfg.key));
   if (sub !== nameOf(cfg.source, cfg.key)) throw new Error(`the file there belongs to another switch: ${sub}`);
   if (!off && exp !== undefined && !(now < exp)) throw new Error(`the "on" ran out at ${when(exp)}`);
-  return { round, off };
+  return { round, off, exp };
 }
 
 // What this computer has seen is a folder of empty files, "3-on" or "3-off". They are only ever added, so checks that
@@ -153,13 +153,18 @@ function lastSeen(home) {
 const seenFile = (home, { round, off }) => path.join(home, "seen", `${round}-${off ? "off" : "on"}`);
 const remember = (home, it) => fs.closeSync(fs.openSync(seenFile(home, it), "a", 0o600));
 
+const NO_SWITCH = (home) => `there is no switch in ${home} yet, its owner makes one with: off-switch init`;
+/** What to do when the key is lost, or when this computer should obey another switch. */
+const AGAIN = (home) => `delete the folder ${home}. The agents here then stay stopped until you have run \`init\` or ` +
+  "`follow`. `init` makes a new key and a new switch, which your other computers have to `follow`";
+
 const reason = (e) => (e.name === "TimeoutError" ? "it is too slow" : e.cause?.code ?? e.cause?.message ?? e.message);
 const stop = (code, why) => ({ go: false, code, why });
 
 async function decide(home, now, fresh) {
   let cfg;
   try { cfg = JSON.parse(fs.readFileSync(path.join(home, "config.json"), "utf8")); } catch (e) {
-    return stop("no-switch", e.code === "ENOENT" ? `there is no switch in ${home} yet` : `config.json: ${e.message}`);
+    return stop("no-switch", e.code === "ENOENT" ? NO_SWITCH(home) : `config.json: ${e.message}`);
   }
   const cacheFile = path.join(home, "cache.json");
   let last = {};
@@ -195,7 +200,8 @@ async function decide(home, now, fresh) {
       ? `${switchedOff(before)}, and the "on" at ${cfg.source} is older than that`
       : `the "on" at ${cfg.source} is of round ${it.round}, and this computer has already seen round ${before.round}`);
   }
-  return { go: true, code: "on", why: `on, round ${it.round}, read ${Math.round(now - last.at)} s ago` };
+  const until = it.exp === undefined ? "" : ` until ${when(it.exp)}`;
+  return { go: true, code: "on", why: `on${until}, round ${it.round}, read ${Math.round(now - last.at)} s ago` };
 }
 
 /** May the agent do its next action? Answers { go, code, why } and never throws: a check that fails is a stop. */
@@ -230,13 +236,28 @@ function newPlace(home, where) {
   const inside = path.relative(real(path.resolve(home)), real(file));
   const outside = inside === ".." || inside.startsWith(`..${path.sep}`) || path.isAbsolute(inside);
   if (!outside && inside !== "switch.jwt") throw new Error(`${file} is in the switch's own folder`);
-  if (!fs.existsSync(path.dirname(file))) throw new Error(`there is no folder ${path.dirname(file)}`);
+  if (!fs.existsSync(path.dirname(file))) {
+    throw new Error(`there is no folder ${path.dirname(file)} (a web address starts with https://)`);
+  }
   if (!fs.lstatSync(file, { throwIfNoEntry: false })) return file;
   if (!fs.existsSync(file)) throw new Error(`${file} is a link that leads nowhere`);
   let text;
   try { text = readDisk(file); } catch (e) { throw new Error(`${file}: ${e.message}`); }
   if (text !== "" && !isSwitch(text)) throw new Error(`${file} is another file, and it would be lost`);
   return file;
+}
+
+/** One switch has one owner. A second one would write over the first, and every computer that obeys the first would
+ *  stop, until its owner writes over the second. Most often it is the same person at their other computer. */
+async function leaveOthers(source, x) {
+  let text;
+  try { text = isWeb(source) ? await readWeb(source, TIMEOUT) : readDisk(source); } catch { return; } // nothing there
+  if (!isSwitch(text)) return;
+  try { signedParts(text, x); } catch {
+    throw new Error(`${source} is already a switch, and its key is not on this computer. To obey it here, run the ` +
+      "`follow` line that `off-switch status` prints on the computer with the key. If nobody needs that switch any " +
+      "more, delete the file there first");
+  }
 }
 
 /** An https address or an absolute path. */
@@ -258,10 +279,19 @@ export function signFile(key, sub, round, off, exp) {
 const paths = (home) => Object.fromEntries(
   ["key.json", "config.json", "off.jwt", "switch.jwt", "seen"].map((n) => [n.split(".")[0], path.join(home, n)]));
 
+function configOf(home) {
+  const { config } = paths(home);
+  if (!fs.existsSync(config)) throw new Error(NO_SWITCH(home));
+  return JSON.parse(fs.readFileSync(config, "utf8"));
+}
+
 function ownerFiles(home) {
-  const p = paths(home);
-  if (!fs.existsSync(p.key)) throw new Error(`the owner's key is not on this computer (${p.key})`);
-  return { p, key: JSON.parse(fs.readFileSync(p.key, "utf8")), cfg: JSON.parse(fs.readFileSync(p.config, "utf8")) };
+  const p = paths(home), cfg = configOf(home);
+  if (!fs.existsSync(p.key)) {
+    throw new Error("only the computer with the owner's key can do this, and the key is not here " +
+      `(${p.key}). If it is lost: ${AGAIN(home)}`);
+  }
+  return { key: JSON.parse(fs.readFileSync(p.key, "utf8")), cfg };
 }
 
 /** Where the owner's commands write the current file. For a web address that is a copy to upload. */
@@ -294,10 +324,13 @@ async function leave(home, cfg) {
     "and see that `status` says so, or add --forget-old if no other computer follows it");
 }
 
-export function init({ home = defaultHome(), where } = {}) {
+export async function init({ home = defaultHome(), where } = {}) {
   const p = paths(home);
-  if (fs.existsSync(p.key) || fs.existsSync(p.config)) throw new Error(`there is already a switch in ${home}`);
+  if (fs.existsSync(p.key) || fs.existsSync(p.config)) {
+    throw new Error(`there is already a switch in ${home}, see \`off-switch status\`. To begin again: ${AGAIN(home)}`);
+  }
   const source = where ? newPlace(home, where) : p.switch;
+  if (where) await leaveOthers(source);
   makeFolder(home);
   const key = generateKeyPairSync("ed25519").privateKey.export({ format: "jwk" });
   put(p.key, JSON.stringify(key));
@@ -307,26 +340,44 @@ export function init({ home = defaultHome(), where } = {}) {
 export async function on({ home = defaultHome(), where, seconds, forgetOld = false } = {}) {
   const { key, cfg } = ownerFiles(home);
   const source = where ? newPlace(home, where) : cfg.source;
+  if (where || !isWeb(source)) await leaveOthers(source, key.x);
   if (source !== cfg.source && !forgetOld) await leave(home, cfg);
   const round = Math.max(cfg.round, lastSeen(home).round) + 1;
   return newRound(home, key, source, round, seconds && Math.floor(clock()) + seconds);
 }
 
+/** Stop, with whatever is left to do it with. `onlyHere` says why no other computer was reached.
+ *
+ *  It needs no key, because the "off" of a round is signed when the round begins. A computer that only follows has no
+ *  such file, and stops itself. */
 export function off({ home = defaultHome() } = {}) {
-  const { p, cfg } = ownerFiles(home);
-  remember(home, { round: cfg.round, off: true }); // this computer stops now, also before the file is uploaded
-  put(target(p, cfg), fs.readFileSync(p.off, "utf8"), 0o644);
+  const p = paths(home), cfg = configOf(home);
+  makeFolder(home);
+  remember(home, { round: Math.max(cfg.round, lastSeen(home).round), off: true }); // before the upload, and first
+  if (!fs.existsSync(p.off) && !fs.existsSync(p.key)) {
+    return { ...cfg, onlyHere: 'the "off" file for the others is on the computer with the key' };
+  }
+  try {
+    if (!fs.existsSync(p.off)) {
+      put(p.off, signFile(ownerFiles(home).key, nameOf(cfg.source, cfg.key), cfg.round, true), 0o644);
+    }
+    put(target(p, cfg), fs.readFileSync(p.off, "utf8"), 0o644);
+  } catch (e) { return { ...cfg, onlyHere: `${cfg.source} can't be written (${e.message})` }; }
   return cfg;
 }
 
 export function follow({ home = defaultHome(), where, key, round = 1 }) {
   const p = paths(home);
-  if (fs.existsSync(p.key)) throw new Error("this computer has the owner's key, it doesn't need to follow");
+  if (fs.existsSync(p.key)) {
+    throw new Error(`this computer has a switch of its own. To obey another one instead: ${AGAIN(home)}`);
+  }
   if (Buffer.from(key ?? "", "base64url").length !== 32) throw new Error("that is not a public key of a switch");
   if (!Number.isSafeInteger(round) || round < 1) throw new Error("the round is a number from 1 up");
   const cfg = { source: place(where), key, round };
   const old = fs.existsSync(p.config) ? JSON.parse(fs.readFileSync(p.config, "utf8")) : undefined;
-  if (old && old.key !== key) fs.rmSync(p.seen, { recursive: true, force: true }); // another owner's rounds
+  if (old && old.key !== key) { // another owner's rounds, and their "off"
+    for (const file of [p.seen, p.off]) fs.rmSync(file, { recursive: true, force: true });
+  }
   makeFolder(home);
   put(p.config, JSON.stringify(cfg));
   if (round > lastSeen(home).round) remember(home, { round, off: false });
@@ -369,7 +420,25 @@ function tellRound(home, cfg) {
     return;
   }
   console.log(`Keep this "off" file on your phone${cfg.round > 1 ? " in place of the old one" : ""}: ${p.off}`);
+  tellFollow(cfg);
+}
+
+function tellFollow(cfg) {
   console.log(`To obey this switch on another computer:\n  off-switch follow ${cfg.source} ${cfg.key} ${cfg.round}`);
+}
+
+function tellPlace(home) {
+  const p = paths(home), cfg = configOf(home), key = fs.existsSync(p.key);
+  if (!key && fs.existsSync(p.off)) {
+    console.log(`The key is gone (${p.key}). \`off\` still works, and \`on\` doesn't. If you have no copy of the ` +
+      `key: ${AGAIN(home)}.`);
+  } else if (!key) {
+    console.log(`The switch lies at ${cfg.source}, and the key is on another computer. \`on\` works only there. ` +
+      "`off` stops the agents of this computer, and no others.");
+  } else if (cfg.source !== p.switch) {
+    console.log(`The switch lies at ${cfg.source}, and the key is on this computer.`);
+    tellFollow(cfg);
+  }
 }
 
 async function main([command, ...args]) {
@@ -382,20 +451,30 @@ async function main([command, ...args]) {
   if (args.length > most) throw new Error(`I don't understand "${args[most]}"`);
   switch (command) {
     case "init": {
-      const cfg = init({ home, where: args[0] });
+      const cfg = await init({ home, where: args[0] });
       console.log(`The switch is on. Your key is in ${home} and stays there.`);
       return tellRound(home, cfg);
     }
     case "on": {
+      const old = configOf(home).source;
       const cfg = await on({ home, where: at, seconds: time && seconds(time), forgetOld });
       console.log(isWeb(cfg.source) ? "The new \"on\" is ready. It counts when it is uploaded." : "The switch is on.");
-      if (at && !forgetOld) console.log("The old place says off now. Run `follow` on each computer that reads it.");
+      const moved = ![cfg.source, paths(home).switch].includes(old) && !forgetOld;
+      if (moved) console.log("The old place says off now. Run `follow` on each computer that reads it.");
       return tellRound(home, cfg);
     }
     case "off": {
       const cfg = off({ home });
-      console.log("Off. An agent on this computer is refused at its next action, if its tool asks this switch.");
-      if (isWeb(cfg.source)) console.log(`For the others, upload ${paths(home).switch}\nto ${cfg.source}`);
+      console.log(`Off${cfg.onlyHere ? ` on this computer only: ${cfg.onlyHere}` : ""}.`);
+      if (cfg.onlyHere) {
+        process.exitCode = 1;
+        console.log('Other computers that obey this switch go on. To stop them too, put the "off" file from your ' +
+          `phone at ${cfg.source}, or write any other text into the file there.`);
+      }
+      console.log("An agent on this computer is refused at its next action, if its tool asks this switch.");
+      if (isWeb(cfg.source) && !cfg.onlyHere) {
+        console.log(`For the others, upload ${paths(home).switch}\nto ${cfg.source}`);
+      }
       return;
     }
     case "follow": {
@@ -408,6 +487,7 @@ async function main([command, ...args]) {
       const verdict = await check({ home, fresh: command !== "check" });
       console.log(`${verdict.go ? "go" : "stop"}: ${verdict.why}`);
       process.exitCode = verdict.go ? 0 : 1;
+      if (command !== "check" && !["no-switch", "error"].includes(verdict.code)) tellPlace(home);
       return;
     }
     default:

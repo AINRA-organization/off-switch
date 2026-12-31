@@ -4,11 +4,14 @@
 Run: python3 -m unittest tests/hermes_switch_test.py (needs `cryptography`, which Hermes brings, and Node for one test).
 OFF_SWITCH_HERMES points at another copy of the plugin folder; tests/hermes_faults.py uses it."""
 
+import datetime
 import importlib.util
+import ipaddress
 import json
 import os
 import shutil
 import socket
+import ssl
 import subprocess
 import sys
 import tempfile
@@ -18,6 +21,11 @@ import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest import mock
+
+from cryptography import x509
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import ec
+from cryptography.x509.oid import NameOID
 
 KIT = Path(__file__).resolve().parent.parent
 PLUGIN = Path(os.environ.get("OFF_SWITCH_HERMES", KIT))
@@ -57,13 +65,13 @@ class Site:
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
 
 
-def raw(answer) -> str:
+def raw(answer, hear=lambda c: c.recv(4096)) -> str:
     """A server that answers with bytes of its own choice, which need not be HTTP."""
     listen = socket.create_server(("127.0.0.1", 0))
 
     def one(c):
         try:
-            c.recv(4096)
+            hear(c)
             answer(c)
         except OSError:
             pass
@@ -76,6 +84,27 @@ def raw(answer) -> str:
 
     threading.Thread(target=serve, daemon=True).start()
     return f"http://127.0.0.1:{listen.getsockname()[1]}/switch.jwt"
+
+
+def certificate(file: Path) -> ssl.SSLContext:
+    """A TLS server for 127.0.0.1, and in the file the certificate to trust."""
+    key, name = ec.generate_private_key(ec.SECP256R1()), x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "test")])
+    now = datetime.datetime.now(datetime.timezone.utc)
+    cert = (x509.CertificateBuilder().subject_name(name).issuer_name(name).public_key(key.public_key())
+            .serial_number(1).not_valid_before(now - datetime.timedelta(days=1))
+            .not_valid_after(now + datetime.timedelta(days=1))
+            .add_extension(x509.SubjectAlternativeName([x509.IPAddress(ipaddress.ip_address("127.0.0.1"))]), False)
+            .add_extension(x509.BasicConstraints(ca=True, path_length=None), True)
+            .add_extension(x509.SubjectKeyIdentifier.from_public_key(key.public_key()), False)
+            .sign(key, hashes.SHA256()))
+    pem = serialization.Encoding.PEM
+    both = file.with_suffix(".both")
+    both.write_bytes(cert.public_bytes(pem) + key.private_bytes(
+        pem, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()))
+    file.write_bytes(cert.public_bytes(pem))
+    server = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    server.load_cert_chain(both)
+    return server
 
 
 def drip(c):
@@ -204,6 +233,7 @@ class Rules(unittest.TestCase):
     def test_web_copy_is_used_for_thirty_seconds(self):
         s = self.site()
         sw.init(self.h, s.url)
+        s.asked.clear()  # init has looked whether another switch lies there
         s.body = self.text("switch.jwt")
         for later in (0, 1, 29):
             self.goes(now=T + later)
@@ -215,6 +245,7 @@ class Rules(unittest.TestCase):
     def test_address_that_is_down_is_asked_every_ten_seconds(self):
         s = self.site()
         sw.init(self.h, s.url)
+        s.asked.clear()
         s.body = self.text("switch.jwt")
         self.goes(now=T)
         s.status = 503
@@ -282,13 +313,119 @@ class Rules(unittest.TestCase):
         time.sleep(0.2)
         self.stops("off", now=T + 45)
 
-    def test_only_some_connections_may_hang(self):
-        sw.init(self.h, raw(drip))
-        with mock.patch.multiple(sw, TIMEOUT=0.4, HANGING=3), mock.patch.object(sw, "_open_questions", set()):
-            for i in range(5):
-                time.sleep(0.1)
-                why = self.stops("unreadable", now=T + 11 * i)
-        self.assertIn("too many connections hang", why)
+    def test_a_hanging_connection_is_closed_after_four_seconds(self):
+        def tls(c):  # begins a long answer of the handshake, and never ends it
+            c.sendall(b"\x16\x03\x03\x40\x00\x02\x00\x3f\xfc")
+            for _ in range(90):
+                c.sendall(b"a")
+                time.sleep(0.3)
+
+        def body(c):
+            c.sendall(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n")
+            for _ in range(90):
+                c.sendall(b" ")
+                time.sleep(0.3)
+
+        def silent(c):
+            c.recv(1)
+
+        def inside_tls(c):
+            with server.wrap_socket(c, server_side=True) as safe:
+                safe.recv(4096)
+                drip(safe)
+
+        server = certificate(self.dir / "cert.pem")
+        self.enterContext(mock.patch.dict(os.environ, SSL_CERT_FILE=str(self.dir / "cert.pem")))
+
+        def case(i, kind, web, answer):
+            began, lasted = time.monotonic(), []
+
+            def timed(c):
+                try:
+                    answer(c)
+                finally:
+                    lasted.append(time.monotonic() - began)
+
+            hear = {"hear": lambda c: None} if answer is inside_tls else {}
+            place, home = raw(timed, **hear).replace("http:", web), self.dir / f"hang{i}"
+            sw.follow(home, place, "A" * 43)
+            began = time.monotonic()
+            v = sw.check(home)
+            back = time.monotonic() - began
+            time.sleep(1.2)
+            found[kind] = v.code, back < 4.8, len(lasted) == 1 and 3.5 < lasted[0] < 5.2
+
+        found, kinds = {}, {"head": ("http:", drip), "body": ("http:", body), "silent": ("http:", silent),
+                            "handshake": ("https:", tls), "inside TLS": ("https:", inside_tls)}
+        cases = [threading.Thread(target=case, args=(i, k, *how)) for i, (k, how) in enumerate(kinds.items())]
+        for c in cases:
+            c.start()
+        for c in cases:
+            c.join()
+        self.assertEqual(found, dict.fromkeys(kinds, ("unreadable", True, True)))
+
+    def test_https_reads_the_switch_and_wants_a_good_certificate(self):
+        said = [b""]
+
+        def answer(c):
+            with server.wrap_socket(c, server_side=True) as safe:
+                safe.recv(4096)
+                safe.sendall(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n" + said[0])
+
+        server = certificate(self.dir / "cert.pem")
+        with mock.patch.dict(os.environ, SSL_CERT_FILE=str(self.dir / "cert.pem")):
+            sw.init(self.h, raw(answer, hear=lambda c: None).replace("http:", "https:"))
+            said[0] = self.text("switch.jwt").encode()
+            self.goes(now=T)
+        self.assertIn("CERTIFICATE_VERIFY_FAILED", self.stops("unreadable", now=T + 301))
+
+    def test_a_connection_that_goes_on_hanging_ends_in_a_stop(self):
+        s = self.site()
+        sw.init(self.h, s.url)
+        s.body = self.text("switch.jwt")
+        self.goes(now=T)
+        s.wait = 30
+        with mock.patch.object(sw, "TIMEOUT", 0.3):
+            for later in range(31, 301, 11):
+                self.goes(now=T + later)
+                time.sleep(0.02)
+            start = time.monotonic()
+            self.assertIn("too slow", self.stops("unreadable", now=T + 311))
+        self.assertLess(time.monotonic() - start, 1)
+
+    def test_all_addresses_behind_a_name_share_the_four_seconds(self):
+        class Dead:
+            def __init__(self, *a): pass
+            def settimeout(self, t): self.t = t
+            def close(self): pass
+
+            def connect(self, place):
+                time.sleep(self.t)
+                raise TimeoutError("timed out")
+
+        found = [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (f"192.0.2.{i}", 443)) for i in range(5)]
+        with (mock.patch.object(sw, "TIMEOUT", 0.4), mock.patch.object(sw.socket, "getaddrinfo", lambda *a, **k: found),
+              mock.patch.object(sw.socket, "socket", Dead)):
+            start = time.monotonic()
+            with self.assertRaises(OSError):
+                sw._Line().dial(("example.org", 443))
+        self.assertLess(time.monotonic() - start, 0.7)
+
+    def test_only_some_attempts_may_hang(self):
+        # A name lookup or a dead network disk can't be ended from here, so no more than a few are begun.
+        end = threading.Event()
+        self.addCleanup(end.set)
+        for i, (hangs, place) in enumerate((("_fetch", "http://127.0.0.1:9/s.jwt"), ("_read_disk", "/gone/s.jwt"))):
+            begun = []
+            with (self.subTest(hangs), mock.patch.multiple(sw, TIMEOUT=0.2, HANGING=3, _open_questions={}),
+                  mock.patch.object(sw, hangs, lambda *a: (begun.append(1), end.wait()))):
+                self.h = self.dir / f"h{i}"
+                sw.follow(self.h, place, "A" * 43)
+                for n in range(6):
+                    time.sleep(0.05)
+                    why = self.stops("unreadable", now=T + 11 * n)
+                self.assertIn("too many attempts to read it hang", why)
+                self.assertLessEqual(len(begun), 4)
 
     def test_a_new_on_arrives_from_a_slow_address(self):
         s = self.site()
@@ -310,9 +447,9 @@ class Rules(unittest.TestCase):
         self.assertEqual(proxy.asked, [])
 
     def test_an_answer_that_is_not_http_is_no_answer(self):
-        said = []
+        said = [b""]
         sw.init(self.h, raw(lambda c: c.sendall(said[0])))
-        said.append(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n" + self.text("switch.jwt").encode())
+        said[0] = b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n" + self.text("switch.jwt").encode()
         self.goes(now=T)
         for bad in (b"no http here\r\n\r\n", b"HTTP/1.1 200 OK\r\nContent-Length: 999\r\n\r\nhalf"):
             said[0] = bad
@@ -407,7 +544,90 @@ class Rules(unittest.TestCase):
             sw.on(self.h, str(self.dir / "nowhere" / "s.jwt"))
         self.goes()  # and nothing has changed
         sw.on(self.h, str(self.dir / "s.jwt"))
-        sw.init(self.dir / "third", str(self.dir / "s.jwt"))  # an old switch may be replaced
+
+    def test_a_second_owner_does_not_write_over_the_first(self):
+        place, site, second = self.dir / "shared.jwt", self.site(), self.dir / "second"
+        sw.init(self.h, str(place))
+        first = place.read_text()
+        with self.assertRaisesRegex(ValueError, "already a switch.*`follow`"):
+            sw.init(second, str(place))
+        self.assertFalse(second.exists())  # nothing half done, so that `follow` works there
+        sw.init(second)
+        with self.assertRaisesRegex(ValueError, "already a switch"):
+            sw.on(second, str(place))
+        self.assertTrue(sw.check(second).go)
+        self.assertEqual(place.read_text(), first)
+        self.goes()
+        # The same at a web address, where the first owner has uploaded their file.
+        third, fourth = self.dir / "third", self.dir / "fourth"
+        sw.init(third, site.url)
+        site.body = (third / "switch.jwt").read_text()
+        for act in (lambda: sw.init(fourth, site.url), lambda: sw.on(second, site.url)):
+            with self.assertRaisesRegex(ValueError, "already a switch"):
+                act()
+        # Two at the same moment, or an old version: the one that lost doesn't fight back.
+        place.write_text((second / "switch.jwt").read_text())
+        self.stops("not-valid")
+        with self.assertRaisesRegex(ValueError, "already a switch"):
+            sw.on(self.h)
+        place.unlink()  # what the sentence says
+        sw.on(self.h)
+        self.goes()
+        sw.on(self.h, str(self.dir / "new.jwt"))
+        sw.on(self.h, str(place))  # one's own old place is no other owner's
+        self.goes()
+
+    def test_off_works_without_the_key(self):
+        place = self.dir / "shared.jwt"
+        cfg = sw.init(self.h, str(place))
+        far, also = self.dir / "far", self.dir / "also"
+        for home in (far, also):
+            sw.follow(home, cfg["source"], cfg["key"], cfg["round"])
+            self.assertTrue(sw.check(home).go)
+        self.assertIn("computer with the key", sw.off(far)[1])  # it stops itself, and says that the others go on
+        self.assertFalse(sw.check(far).go)
+        self.assertTrue(sw.check(also).go)
+        sw.on(self.h)
+        self.assertTrue(sw.check(far).go)  # the owner's next on counts there too
+        (self.h / "key.json").unlink()
+        self.assertIsNone(sw.off(self.h)[1])
+        for home in (self.h, far, also):
+            self.assertEqual(sw.check(home).code, "off")
+        with self.assertRaisesRegex(ValueError, "If it is lost"):
+            sw.on(self.h)
+
+    def test_off_stops_this_computer_whatever_is_missing(self):
+        folder = self.dir / "folder"
+        folder.mkdir()
+        sw.init(self.h, str(folder / "s.jwt"))
+        self.goes()
+        (self.h / "off.jwt").unlink()
+        self.assertIsNone(sw.off(self.h)[1])  # signed again
+        self.stops("off")
+        sw.on(self.h)
+        shutil.rmtree(self.h / "seen")
+        sw.off(self.h)
+        self.stops("off")
+        sw.on(self.h)
+        self.goes()
+        shutil.rmtree(folder)
+        self.assertIn("can't be written", sw.off(self.h)[1])
+        self.stops("older")
+
+    def test_off_before_init_says_what_to_do(self):
+        for act in (sw.off, sw.on):
+            with self.assertRaisesRegex(ValueError, "no switch in .* yet.*hermes off-switch init"):
+                act(self.h)
+
+    def test_a_follower_forgets_the_files_of_its_own_old_switch(self):
+        place = self.dir / "shared.jwt"
+        cfg = sw.init(self.dir / "owner", str(place))
+        sw.init(self.h)
+        (self.h / "key.json").unlink()
+        sw.follow(self.h, cfg["source"], cfg["key"])
+        before = place.read_text()
+        self.assertIsNotNone(sw.off(self.h)[1])
+        self.assertEqual(place.read_text(), before)
 
     def test_the_folder_is_closed_to_others(self):
         self.h.mkdir()
@@ -444,7 +664,7 @@ class Rules(unittest.TestCase):
     def test_on_with_an_end(self):
         sw.init(self.h)
         sw.on(self.h, seconds=3600)
-        self.goes()
+        self.assertRegex(sw.check(self.h).why, r"on until \d{4}-\d\d-\d\d \d\d:\d\d, round 2")
         self.assertIn("ran out", self.stops("not-valid", now=time.time() + 3601))
 
     def test_follower_starts_from_the_round_it_was_told(self):
@@ -483,20 +703,28 @@ class Rules(unittest.TestCase):
             self.assertNotIn(key["d"], self.text(name))
 
     def test_status_says_what_it_knows_of_an_agent(self):
+        for has_plugin, asked_at, refused, off, said in (
+                (False, T, False, False, "WON'T STOP"), (None, T, False, False, "UNKNOWN"),
+                (True, None, False, False, "never asked"), (True, T, False, False, "last asked"),
+                (True, T, False, True, "not since the off"), (True, T, True, True, "was refused")):
+            self.assertIn(said, sw.describe("w", has_plugin, asked_at, refused, off))
+
+    def test_no_clock_says_whether_an_agent_was_refused(self):
         sw.init(self.h)
         agent = self.dir / "agent"
-        self.assertIsNone(sw.last_asked(self.h, agent))
-        self.assertIsNone(sw.off_since(self.h))
-        sw.asked(self.h, agent)
-        asked = sw.last_asked(self.h, agent)
-        self.assertLess(abs(asked - time.time()), 5)
+        self.assertEqual((sw.last_asked(self.h, agent), sw.is_off(self.h)), ((None, False), False))
+        sw.asked(self.h, agent, sw.check(self.h))
+        note = sw._note(self.h, agent)
+        os.utime(note, (time.time() + 7200,) * 2)  # the clock was two hours ahead when it asked
         sw.off(self.h)
-        off_at = sw.off_since(self.h)
-        for has_plugin, asked_at, off_since, said in (
-                (False, asked, None, "WON'T STOP"), (None, asked, None, "UNKNOWN"), (True, None, None, "never asked"),
-                (True, asked, None, "last asked"), (True, off_at - 9, off_at, "not since the off"),
-                (True, off_at + 9, off_at, "was refused")):
-            self.assertIn(said, sw.describe("w", has_plugin, asked_at, off_since))
+        self.assertTrue(sw.is_off(self.h))
+        self.assertFalse(sw.last_asked(self.h, agent)[1])
+        sw.asked(self.h, agent, sw.check(self.h))
+        os.utime(note, (T - 10**9,) * 2)  # and now it is years behind
+        self.assertEqual(sw.last_asked(self.h, agent), (T - 10**9, True))
+        sw.on(self.h)
+        self.goes()
+        self.assertFalse(sw.last_asked(self.h, agent)[1])
 
     @unittest.skipUnless(shutil.which("node"), "needs Node")
     def test_both_programs_read_each_others_files(self):
