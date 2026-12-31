@@ -34,6 +34,16 @@ sw = sys.modules["off_switch_core"] = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(sw)
 
 T = 1_800_000_000
+V01 = "d2c94aebb4b53a6b6f372e0b1bd41fd47a2baf4c"  # the version 0.1.0 that people have installed
+
+
+def version_01(name: str) -> bytes:
+    """A file of version 0.1, from the history of this repository."""
+    show = ["git", "-C", KIT, "show", f"{V01}:{name}"]
+    run = subprocess.run(show, capture_output=True) if shutil.which("git") else None
+    if run is None or run.returncode:
+        raise unittest.SkipTest("needs the history of the repository")
+    return run.stdout
 
 
 class Site:
@@ -639,6 +649,111 @@ class Rules(unittest.TestCase):
                 self.assertTrue(sw.check(far, now=T + 900).go)
                 self.assertFalse(sw.lift(far))
 
+    def test_an_agent_with_version_01_stops_too(self):
+        (self.dir / "old_switch.py").write_bytes(version_01("switch.py"))
+        spec = importlib.util.spec_from_file_location("old_switch", self.dir / "old_switch.py")
+        old = sys.modules["old_switch"] = importlib.util.module_from_spec(spec)
+        self.addCleanup(sys.modules.pop, "old_switch")
+        spec.loader.exec_module(old)
+        s = self.site()
+        for i, where in enumerate((str(self.dir / "shared.jwt"), s.url)):
+            with self.subTest(where=where):
+                owner, far = self.dir / f"owner{i}", self.dir / f"far{i}"
+                s.body = ""
+                cfg = sw.init(owner, where)
+                s.body = (owner / "switch.jwt").read_text() if sw.is_web(where) else ""
+                sw.follow(far, cfg["source"], cfg["key"], cfg["round"])
+                self.assertTrue(old.check(far, now=T).go)
+                sw.off(far)  # no key here
+                for later in (1, 31, 200):
+                    self.assertIn("switched off by its owner", old.check(far, now=T + later).why)
+                other = sw.init(self.dir / f"another{i}", str(self.dir / f"another{i}.jwt"))
+                sw.follow(far, other["source"], other["key"], other["round"])  # forgets the first owner's rounds
+                self.assertFalse(old.check(far, now=T + 201).go)
+                sw.lift(far)
+                self.assertTrue(old.check(far, now=T + 202).go)
+                sw.off(owner)
+                self.assertFalse(old.check(owner, now=T + 203).go)
+                self.assertEqual(sw.on(owner)["round"], 2)
+
+    def test_status_names_an_old_plugin(self):
+        for version, two, said, stops in (("0.1.0", False, "which is old", True), ("0.1.0", True, "WON'T STOP", False),
+                                          ("unknown", False, "WON'T STOP", False), ("0.2.0", True, "last asked", True),
+                                          ("0.10.0", True, "last asked", True), ("1.0", True, "last asked", True)):
+            line, stop = sw.describe("w", True, T, False, False, version, two)
+            self.assertIn(said, line)
+            self.assertEqual((stop, "plugins update off-switch" in line), (stops, "asked" not in line))
+
+    def test_a_planted_link_costs_nobody_a_file(self):
+        shared, secret = self.dir / "shared", self.dir / "secret"
+        shared.mkdir()
+        secret.write_text("my secret")
+        secret.chmod(0o600)
+        place = shared / "s.jwt"
+        sw.init(self.h, str(place))
+
+        def untouched():
+            self.assertEqual((secret.read_text(), secret.stat().st_mode & 0o777), ("my secret", 0o600))
+
+        for n in range(300):  # the names that version 0.1 would have taken
+            (shared / f"s.jwt.{os.getpid()}-{n}.tmp").symlink_to(secret)
+        self.assertIsNone(sw.off(self.h)[1])
+        untouched()
+        with mock.patch.object(sw.secrets, "token_hex", lambda n: "guessed"):
+            (shared / "s.jwt.guessed.tmp").symlink_to(secret)
+            self.assertIn("can't be written", str(sw.off(self.h)[1]))
+        untouched()
+        place.unlink()
+        place.symlink_to(secret)  # and in the place of the switch itself
+        self.assertIsNone(sw.off(self.h)[1])
+        untouched()
+        self.assertEqual((place.is_symlink(), place.read_text()), (False, self.text("off.jwt")))
+        self.assertEqual([f.name for f in shared.glob("*.tmp") if not f.is_symlink()], [])
+
+    def test_two_switches_are_named(self):
+        other = self.dir / "elsewhere"
+        for home in (self.h, other):
+            sw.init(home)
+        self.assertIsNone(sw.elsewhere(self.h))
+        with mock.patch.dict(os.environ, OFF_SWITCH_HOME=str(other)):
+            self.assertIn(str(other), str(sw.elsewhere(self.h)))
+        with mock.patch.dict(os.environ, OFF_SWITCH_HOME=str(self.h)):
+            self.assertIsNone(sw.elsewhere(self.h))
+
+    def test_a_damaged_file_says_what_to_do(self):
+        what = "is damaged. Put a good copy of it back.*delete the folder"
+        for name, bad in ((n, b) for n in ("config.json", "key.json") for b in ("", "{", "[]", "null", '{"x": 1}')):
+            with self.subTest(name=name, bad=bad):
+                shutil.rmtree(self.h, ignore_errors=True)
+                sw.init(self.h)
+                (self.h / name).write_text(bad)
+                with self.assertRaisesRegex(ValueError, f"{name} {what}"):
+                    sw.on(self.h)
+                if name == "config.json":
+                    self.assertRegex(self.stops("error"), what)
+                    with self.assertRaisesRegex(ValueError, f"agents here are stopped.*{what}"):
+                        sw.off(self.h)
+                else:
+                    self.assertIsNone(sw.off(self.h)[1])
+                self.assertFalse(sw.check(self.h).go)
+
+    def test_on_and_follow_work_when_the_memory_is_gone(self):
+        place = self.dir / "shared.jwt"
+        cfg = sw.init(self.h, str(place))
+        far = self.dir / "far"
+        sw.follow(far, cfg["source"], cfg["key"], cfg["round"])
+        for home in (self.h, far):
+            shutil.rmtree(home / "seen")
+            self.assertRegex(sw.check(home).why, "seen is missing.*type `on`.*`follow` line again")
+        stranger = sw.init(self.dir / "stranger", str(self.dir / "t.jwt"))
+        with self.assertRaisesRegex(ValueError, "already a switch"):
+            sw.on(self.h, stranger["source"])
+        self.stops("off")  # an `on` that failed doesn't let anything go
+        cfg = sw.on(self.h)
+        self.goes()
+        sw.follow(far, cfg["source"], cfg["key"], cfg["round"])
+        self.assertTrue(sw.check(far).go)
+
     def test_a_web_address_that_does_not_say_off_yet_is_not_left(self):
         s = self.site()
         sw.init(self.h, s.url)
@@ -801,7 +916,9 @@ class Rules(unittest.TestCase):
                 (False, T, False, False, "WON'T STOP"), (None, T, False, False, "UNKNOWN"),
                 (True, None, False, False, "never asked"), (True, T, False, False, "last asked"),
                 (True, T, False, True, "not since the off"), (True, T, True, True, "was refused")):
-            self.assertIn(said, sw.describe("w", has_plugin, asked_at, refused, off))
+            line, stops = sw.describe("w", has_plugin, asked_at, refused, off)
+            self.assertIn(said, line)
+            self.assertEqual(stops, bool(has_plugin))
 
     def test_no_clock_says_whether_an_agent_was_refused(self):
         sw.init(self.h)

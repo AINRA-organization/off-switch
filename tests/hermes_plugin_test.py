@@ -24,6 +24,7 @@ spec = importlib.util.spec_from_file_location("off_switch_plugin", PLUGIN / "__i
                                               submodule_search_locations=[str(PLUGIN)])
 plugin = sys.modules["off_switch_plugin"] = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(plugin)
+switch = plugin.switch
 
 
 class Gates(unittest.TestCase):
@@ -32,7 +33,12 @@ class Gates(unittest.TestCase):
         self.addCleanup(folder.cleanup)
         self.home = Path(folder.name)
         self.enterContext(mock.patch.dict(os.environ, HOME=folder.name, USERPROFILE=folder.name))
-        self.host = self.enterContext(TestHost(plugin.plugin, services=FakeServices(session_id="s")))
+        agent = self.home / "agent"  # the one agent of this Hermes, with the plugin
+        (agent / "plugins" / "off-switch").mkdir(parents=True)
+        (agent / "plugins" / "off-switch" / "plugin.yaml").write_text("name: off-switch\nversion: 0.2.0\n")
+        (agent / "config.yaml").write_text("plugins:\n  enabled: [off-switch]\n")
+        services = FakeServices(session_id="s", profile_home=agent)
+        self.host = self.enterContext(TestHost(plugin.plugin, services=services, plugin_id="off-switch"))
 
     def ask(self):
         call = {"tool_name": "terminal", "args": {"command": "ls"}, "session_id": "s"}
@@ -93,11 +99,12 @@ class Gates(unittest.TestCase):
         self.assertIn("the key is on another computer", said("")[1])
         status, text = said("off")
         self.assertEqual(status, 1)
-        self.assertRegex(text, "(?s)Off on this computer only.*Other computers .* go on.*stays off here until")
-        self.assertRegex(said("status")[1], "(?s)^stop: switched off on this computer.*stays off here until")
+        self.assertRegex(text, "(?s)Off for your user on this computer only.*Other computers .* go on")
+        self.assertRegex(text, "stays off until you.*as the same user")
+        self.assertRegex(said("status")[1], "(?s)^stop: switched off on this computer.*as the same user.*other users")
         self.assertEqual(said("on", "--for", "8h")[0], 1)  # that needs the key
         self.assertIsNotNone(self.ask()[0])
-        self.assertRegex(said("on")[1], "(?s)typed on this computer is lifted.*stop: switched off by its owner")
+        self.assertRegex(said("on")[1], "(?s)that you typed here is lifted.*stop: switched off by its owner")
         self.assertRegex(said("on")[1], "only the computer with the owner's key")
         shutil.rmtree(own / "seen")
         self.assertRegex(said("status")[1], "^stop: ")
@@ -111,13 +118,30 @@ class Gates(unittest.TestCase):
         ctx = SimpleNamespace(plugin_id="off-switch", services=services)
         for agent in (root, w9):
             (agent / "plugins" / "off-switch").mkdir(parents=True)
-            (agent / "plugins" / "off-switch" / "plugin.yaml").touch()
+            (agent / "plugins" / "off-switch" / "plugin.yaml").write_text("name: off-switch\nversion: 0.2.0\n")
             (agent / "config.yaml").write_text("plugins:\n  enabled: [off-switch]\n")
         self.host.run_command("off-switch init")
         for agent in (root, w9):
             plugin._ask(SimpleNamespace(profile_home=str(agent)))
         self.assertNotIn("WON'T", plugin.show(ctx, {}).text)
+        self.assertEqual(plugin.off(ctx, {}).status, 0)
+        manifest = w9 / "plugins" / "off-switch" / "plugin.yaml"
+        for text, line, stops in (("version: 0.1.0", "w9: has the plugin 0.1.0, which is old.*-p w9 plugins update", 0),
+                                  ("version: [", "w9: WON'T STOP FOR SURE.*can't be read.*-p w9 plugins update", 1)):
+            manifest.write_text(text)
+            said = plugin.off(ctx, {})
+            self.assertRegex(said.text, line)
+            self.assertEqual((said.status, "NOT EVERY AGENT STOPS" in said.text), (stops, bool(stops)))
+        manifest.write_text("version: 0.1.0")
+        switch.init(self.home / "elsewhere")
+        with mock.patch.dict(os.environ, OFF_SWITCH_HOME=str(self.home / "elsewhere")):
+            said = plugin.off(ctx, {})
+            self.assertRegex(said.text, "(?s)NOT EVERY AGENT STOPS.*w9: WON'T STOP.*points to another switch")
+            self.assertEqual(said.status, 1)
+            self.assertIn("points to another switch", plugin.show(ctx, {}).text)
+        manifest.write_text("version: 0.2.0")
         (w9 / "config.yaml").write_text("plugins:\n  enabled: [off-switch]\n  disabled: [off-switch]\n")
+        self.assertEqual(plugin.off(ctx, {}).status, 1)
         for said in (plugin.show(ctx, {}).text, plugin.off(ctx, {}).text):
             self.assertRegex(said, r"w9: WON'T STOP.*last asked")
             self.assertRegex(said, r"default: has the plugin")

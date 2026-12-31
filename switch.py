@@ -16,11 +16,11 @@ import contextlib
 import errno
 import hashlib
 import http.client
-import itertools
 import json
 import math
 import os
 import re
+import secrets
 import shutil
 import socket
 import stat
@@ -44,8 +44,7 @@ TIMEOUT = 4  # seconds the whole fetch may take, then its connection is closed
 OFF_WAIT = 1  # seconds for the first try to find a new "on" after an "off"; a second try gets the whole TIMEOUT
 HANGING = 8  # attempts to read that may hang where nothing can end them: in a name lookup, or on a dead network disk
 LIMIT = 65536  # bytes; a switch file has about 400
-
-_writes = itertools.count()
+SHARED = 0o644  # the switch itself is for everybody to read, and nothing in it is secret
 
 
 @dataclass(frozen=True)
@@ -75,13 +74,50 @@ def default_home() -> Path:
     return Path.home() / ".off-switch"
 
 
-def _moved(home: Path) -> str | None:
-    """What to tell somebody whose switch is where OFF_SWITCH_HOME said, which version 0.1 went by."""
+class Broken(ValueError):
+    """Something in the switch's own folder is damaged or gone. The text says what to do."""
+
+
+def _own_file(file: Path, good) -> dict:
+    """key.json or config.json. ``good`` looks at what is in it."""
+    try:
+        data = json.loads(file.read_text(encoding="utf-8"))
+        if good(data):
+            return data
+    except (ValueError, KeyError, TypeError, AttributeError):
+        pass
+    raise Broken(f"{file} is damaged. Put a good copy of it back. If you have none: {AGAIN.format(file.parent)}")
+
+
+def _good_config(c) -> bool:
+    return isinstance(c["source"], str) and len(_unb64(c["key"])) == 32 and type(c["round"]) is int
+
+
+def _good_key(k) -> bool:
+    return len(_unb64(k["d"])) == 32 and len(_unb64(k["x"])) == 32
+
+
+def _other_folder(home: Path) -> Path | None:
+    """The switch that OFF_SWITCH_HOME points to, when there is one. Version 0.1 went by it."""
     old = Path(os.environ.get("OFF_SWITCH_HOME") or home)
-    if old == home or not (old / "config.json").exists():
+    return old if os.path.realpath(old) != os.path.realpath(home) and (old / "config.json").exists() else None
+
+
+def elsewhere(home: Path) -> str | None:
+    """What to say when there are two switches, this one and the one that OFF_SWITCH_HOME points to."""
+    old = _other_folder(home)
+    return old and (f"OFF_SWITCH_HOME points to another switch, in {old}. This command doesn't touch it. An agent that "
+                    "still has plugin 0.1 may obey that one, and goes on. Update the plugin of each agent, restart "
+                    "Hermes, and delete that folder.")
+
+
+def _moved(home: Path) -> str | None:
+    """What to say when the only switch is where OFF_SWITCH_HOME points."""
+    old = _other_folder(home)
+    if old is None:
         return None
     say = f"your switch is in {old}, where OFF_SWITCH_HOME points. That is not read any more. Move the folder to {home}"
-    if json.loads((old / "config.json").read_text(encoding="utf-8"))["source"] == str(old / "switch.jwt"):
+    if _own_file(old / "config.json", _good_config)["source"] == str(old / "switch.jwt"):
         say += f", then type: hermes off-switch on --at {home / 'switch.jwt'} --forget-old"
     return say
 
@@ -110,19 +146,44 @@ def _unb64(text: str) -> bytes:
 
 
 def _put(file: Path, text: str, mode: int = 0o600, sure: bool = True) -> None:
-    """Write a whole file. ``sure``: it is still there when the power goes a moment later."""
-    file = Path(os.path.realpath(file, strict=True)) if file.is_symlink() else file  # writing keeps a link
-    tmp = file.with_name(f"{file.name}.{os.getpid()}-{next(_writes)}.tmp")
-    with open(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode), "w", encoding="utf-8") as f:
-        f.write(text)
-        f.flush()
+    """Write a whole file. ``sure``: it is still there when the power goes a moment later.
+
+    Others may be able to write to the folder. So the new file has a name that nobody can guess, and it is opened only
+    if nothing lies there, not even a link."""
+    file = _behind(file, mode)
+    tmp = file.with_name(f"{file.name}.{secrets.token_hex(8)}.tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, mode)
+    try:
+        with open(fd, "w", encoding="utf-8") as f:
+            f.write(text)
+            f.flush()
+            with contextlib.suppress(OSError, AttributeError):  # Windows has none
+                os.fchmod(fd, mode)  # a umask of 077 would hide the shared file from the others who have to read it
+            if sure:
+                _sync(fd)
+        os.replace(tmp, file)  # a reader sees the old file or the new one, never half of one
+    except BaseException:
         with contextlib.suppress(OSError):
-            os.chmod(tmp, mode)  # a umask of 077 would hide the shared file from the others who have to read it
-        if sure:
-            _sync(f.fileno())
-    os.replace(tmp, file)  # a reader sees the old file or the new one, never half of one
+            os.unlink(tmp)
+        raise
     if sure:
         _sync_folder(file.parent)
+
+
+def _behind(file: Path, mode: int) -> Path:
+    """Writing keeps a link. But somebody may have put a link to another file in the place of the shared switch. Then
+    the link itself is replaced, and the other file stays as it is."""
+    if not file.is_symlink():
+        return file
+    real = os.path.realpath(file, strict=True)
+    if mode == SHARED:
+        try:
+            text = _read_disk(real)
+        except Wrong:
+            return file
+        if text and not _is_switch(text):
+            return file
+    return Path(real)
 
 
 def _sync(fd: int) -> None:
@@ -392,8 +453,12 @@ def _open(text: str, cfg: dict, now: float) -> tuple[Seen, float | None]:
 # What this computer has seen is a folder of empty files, "3-on" or "3-off". They are only ever added, so checks that
 # run at the same moment can't make each other forget an "off".
 def _last_seen(home: Path) -> Seen:
-    found = (re.fullmatch(r"(\d+)-(on|off)", n) for n in os.listdir(home / "seen"))
-    return max((Seen(int(m[1]), m[2] == "off") for m in found if m), default=Seen(0, False))
+    try:
+        found = [re.fullmatch(r"(\d+)-(on|off)", n) for n in os.listdir(home / "seen")]
+    except FileNotFoundError:
+        raise Broken(f"the folder {home / 'seen'} is missing. With the key on this computer, type `on`. Without it, "
+                     "run the `follow` line again, which `status` prints on the computer with the key") from None
+    return max((Seen(int(m[1]), m[2] == "off") for m in found if m and int(m[1]) < NO_ROUND), default=Seen(0, False))
 
 
 def _remember(home: Path, it: Seen) -> None:
@@ -403,6 +468,19 @@ def _remember(home: Path, it: Seen) -> None:
 # "I said off here, so it stays off here until I say on here." An `off` that was typed on this computer is an empty file
 # of its own. No switch file from anywhere lifts it, whatever its round, so it doesn't matter what this computer has
 # or hasn't read of the switch at that moment.
+#
+# An agent with plugin 0.1 doesn't know that file. For it there is an "off" of a round that no switch can have. It takes
+# that for the newest thing seen and stops too. With the key here it isn't needed, because 0.1 goes by the round's own
+# "off", and 0.1's `on` would count on from it.
+NO_ROUND = 2**53
+
+
+def _hold(home: Path) -> None:
+    _touch(home / "held")
+    if not has_key(home) and (home / "seen").is_dir():
+        _touch(home / "seen" / Seen(NO_ROUND, True).name)
+
+
 def _held(home: Path) -> float | None:
     """Since when is it off here because somebody typed `off` here?"""
     try:
@@ -415,13 +493,14 @@ def lift(home: Path) -> bool:
     """Take back the `off` that was typed on this computer. What the switch itself says counts again."""
     if _held(home) is None:
         return False
+    (home / "seen" / Seen(NO_ROUND, True).name).unlink(missing_ok=True)
     os.unlink(home / "held")
     return True
 
 
 def _decide(home: Path, now: float, fresh: bool) -> Verdict:
     try:
-        cfg = json.loads((home / "config.json").read_text(encoding="utf-8"))
+        cfg = _own_file(home / "config.json", _good_config)
     except FileNotFoundError:
         return Verdict(False, "no-switch", _no_switch(home))
     source = cfg["source"]
@@ -563,7 +642,7 @@ def sign_file(key: dict, sub: str, rnd: int, off: bool, exp: int | None = None) 
 
 def config(home: Path) -> dict:
     try:
-        return json.loads((home / "config.json").read_text(encoding="utf-8"))
+        return _own_file(home / "config.json", _good_config)
     except FileNotFoundError:
         raise ValueError(_no_switch(home)) from None
 
@@ -577,7 +656,7 @@ def _owner_files(home: Path) -> tuple[dict, dict]:
     if not has_key(home):
         raise ValueError("only the computer with the owner's key can do this, and the key is not here "
                          f"({home / 'key.json'}). If it is lost: {AGAIN.format(home)}")
-    return json.loads((home / "key.json").read_text(encoding="utf-8")), cfg
+    return _own_file(home / "key.json", _good_key), cfg
 
 
 AGAIN = ("delete the folder {}. The agents here then stay stopped until you have run `init` or `follow`. `init` makes "
@@ -592,9 +671,9 @@ def target(home: Path, cfg: dict) -> Path:
 def _new_round(home: Path, key: dict, source: str, rnd: int, exp: int | None = None) -> dict:
     cfg = {"source": source, "key": key["x"], "round": rnd}
     sub = _name_of(source, key["x"])
-    _put(home / "off.jwt", sign_file(key, sub, rnd, True), 0o644)
+    _put(home / "off.jwt", sign_file(key, sub, rnd, True), SHARED)
     _put(home / "config.json", json.dumps(cfg))
-    _put(target(home, cfg), sign_file(key, sub, rnd, False, exp), 0o644)
+    _put(target(home, cfg), sign_file(key, sub, rnd, False, exp), SHARED)
     return cfg
 
 
@@ -609,7 +688,7 @@ def _leave(home: Path, cfg: dict) -> None:
     """Before the switch moves: whoever still reads the old place must find an "off" there, or go on for ever."""
     try:
         if not is_web(cfg["source"]):
-            return _put(Path(cfg["source"]), (home / "off.jwt").read_text(encoding="utf-8"), 0o644)
+            return _put(Path(cfg["source"]), (home / "off.jwt").read_text(encoding="utf-8"), SHARED)
         if check(home, fresh=True, far=True).code == "off":
             return None
     except OSError:
@@ -640,6 +719,9 @@ def init(home: Path, where: str | None = None) -> dict:
 
 def on(home: Path, where: str | None = None, seconds: int | None = None, forget_old: bool = False) -> dict:
     key, cfg = _owner_files(home)
+    if not (home / "seen").exists():  # what was seen is lost, so it stays off until the new round is there
+        _hold(home)
+        _make_folder(home)
     source = _new_place(home, where) if where else cfg["source"]
     if where or not is_web(source):
         _leave_others(source, key["x"])
@@ -659,15 +741,20 @@ def off(home: Path) -> tuple[dict, str | None]:
     when the round began, so it needs no key. A computer that only follows has no such file, and stops itself."""
     if (home / "config.json").exists():
         _touch(home / "held")
-    cfg = config(home)
-    _make_folder(home)
+        _make_folder(home)
+        _hold(home)
+    try:
+        cfg = config(home)
+    except Broken as e:
+        raise ValueError(f"the agents here are stopped, and those on other computers may go on, because {e}") from None
     if has_key(home) or (home / "off.jwt").exists():
-        _remember(home, Seen(cfg["round"], True))  # after the next `on`, the old "on" at a web address stays old
+        # After the next `on`, the old "on" that is still at a web address stays old.
+        _remember(home, Seen(max(cfg["round"], _last_seen(home).round), True))
     try:
         if has_key(home) and not (home / "off.jwt").exists():
             key, _ = _owner_files(home)
-            _put(home / "off.jwt", sign_file(key, _name_of(cfg["source"], key["x"]), cfg["round"], True), 0o644)
-        _put(target(home, cfg), (home / "off.jwt").read_text(encoding="utf-8"), 0o644)
+            _put(home / "off.jwt", sign_file(key, _name_of(cfg["source"], key["x"]), cfg["round"], True), SHARED)
+        _put(target(home, cfg), (home / "off.jwt").read_text(encoding="utf-8"), SHARED)
     except FileNotFoundError as e:
         if not (home / "off.jwt").exists():
             return cfg, 'the "off" file for the others is on the computer with the key'
@@ -690,14 +777,16 @@ def follow(home: Path, where: str, key: str, rnd: int = 1) -> dict:
         raise ValueError("the round is a number from 1 up")
     cfg = {"source": _place(where), "key": key, "round": rnd}
     try:
-        same = json.loads((home / "config.json").read_text(encoding="utf-8")).get("key") == key
-    except OSError:
+        same = config(home)["key"] == key
+    except ValueError:  # none, or a damaged one: then what was seen stays
         same = True
     if not same:
         shutil.rmtree(home / "seen", ignore_errors=True)  # another owner's rounds, and their "off"
         (home / "off.jwt").unlink(missing_ok=True)
     _make_folder(home)
     _put(home / "config.json", json.dumps(cfg))
+    if is_held(home):
+        _hold(home)
     if rnd > _last_seen(home).round:
         _remember(home, Seen(rnd, False))
     return cfg
@@ -730,7 +819,7 @@ def last_asked(home: Path, agent_home: Path) -> tuple[float | None, bool]:
     try:
         note, it = _note(home, agent_home), _off_name(home)
         return note.stat().st_mtime, it is not None and note.read_text(encoding="utf-8") == it
-    except OSError:
+    except (OSError, Broken):
         return None, False
 
 
@@ -745,7 +834,7 @@ def _off_name(home: Path) -> str | None:
 def is_off(home: Path) -> bool:
     try:
         return _off_name(home) is not None
-    except FileNotFoundError:
+    except Broken:
         return False
 
 
@@ -753,8 +842,29 @@ def is_held(home: Path) -> bool:
     return _held(home) is not None
 
 
-def describe(name: str, has_plugin: bool | None, asked_at: float | None, refused: bool, off: bool) -> str:
-    """What is known of one agent, in one line."""
+def is_old(version: str) -> bool | None:
+    """Is this a plugin from before 0.2? None when that can't be said."""
+    m = re.match(r"(\d+)\.(\d+)", version)
+    return (int(m[1]), int(m[2])) < (0, 2) if m else None
+
+
+def describe(name: str, has_plugin: bool | None, asked_at: float | None, refused: bool, off: bool,
+             version: str = "0.2", two: bool = False) -> tuple[str, bool]:
+    """What is known of one agent, in one line, and whether it stops. ``two``: OFF_SWITCH_HOME points to another switch,
+    which an agent with plugin 0.1 may obey."""
+    line, old = _describe(name, has_plugin, asked_at, refused, off), is_old(version)
+    if not has_plugin or old is False:
+        return line, bool(has_plugin)
+    update = f"Update it: hermes -p {name} plugins update off-switch"
+    if old is None:
+        return f"  {name}: WON'T STOP FOR SURE, the version of its plugin can't be read. {update}", False
+    if two:
+        return f"  {name}: WON'T STOP FOR SURE, it has plugin {version} and may obey the other switch. {update}", False
+    return (f"  {name}: has the plugin {version}, which is old. It stops too, unless OFF_SWITCH_HOME was set when "
+            f"Hermes started. {update}"), True
+
+
+def _describe(name: str, has_plugin: bool | None, asked_at: float | None, refused: bool, off: bool) -> str:
     last = "it has never asked the switch" if asked_at is None else f"it last asked the switch {_when(asked_at)}"
     if has_plugin is False:
         return f"  {name}: WON'T STOP, the plugin is not switched on in its config ({last})"

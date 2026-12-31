@@ -63,15 +63,27 @@ def _has_plugin(agent_home: Path, plugin_id: str) -> bool | None:
         return None
 
 
-def _tell_agents(ctx: CliContext, home: Path) -> list[str]:
+def _version(agent_home: Path, plugin_id: str) -> str:
+    try:
+        text = (agent_home / "plugins" / plugin_id / "plugin.yaml").read_text(encoding="utf-8-sig")
+        return str(YAML(typ="safe").load(text)["version"])
+    except Exception:
+        return "unknown"
+
+
+def _tell_agents(ctx: CliContext, home: Path) -> tuple[list[str], bool]:
+    """A line for each agent, and whether all of them stop."""
     off, agents = switch.is_off(home), _agents(ctx)
     has = {name: _has_plugin(folder, ctx.plugin_id) for name, folder in agents.items()}
     lines = ["The agents of this Hermes:"]
-    lines += [switch.describe(n, has[n], *switch.last_asked(home, folder), off) for n, folder in agents.items()]
+    two = switch.elsewhere(home)
+    known = [switch.describe(n, has[n], *switch.last_asked(home, folder), off, _version(folder, ctx.plugin_id),
+                             bool(two)) for n, folder in agents.items()]
+    lines += [line for line, _ in known]
     if False in has.values():
         lines.append("To give an agent the switch: "
                      "hermes -p <agent> plugins install AINRA-organization/off-switch --enable")
-    return lines
+    return lines + ([two] if two else []), all(stops for _, stops in known)
 
 
 def _answer(act) -> CliResult:
@@ -92,8 +104,9 @@ def _tell_round(home: Path, cfg: dict) -> list[str]:
     return [*lines, f'Keep this "off" file on your phone{instead}: {home / "off.jwt"}', *_tell_follow(cfg)]
 
 
-STAYS = ("It stays off here until somebody types `hermes off-switch on` on this computer. An \"on\" from anywhere else "
-         "doesn't lift it.")
+# "This computer" is always one user of it, because the folder is in the user's home folder.
+STAYS = ("It stays off until you type `hermes off-switch on` here, as the same user. An \"on\" from anywhere else "
+         "doesn't lift it. Agents of other users of this computer aren't touched by what you type here.")
 
 
 def _tell_state(ctx: CliContext, home: Path) -> tuple[list[str], int]:
@@ -103,7 +116,7 @@ def _tell_state(ctx: CliContext, home: Path) -> tuple[list[str], int]:
         lines.append(STAYS)
     if verdict.code in ("no-switch", "error"):
         return lines, 1
-    return lines + _tell_agents(ctx, home) + _tell_place(home), 0 if verdict.go else 1
+    return lines + _tell_agents(ctx, home)[0] + _tell_place(home), 0 if verdict.go else 1
 
 
 def _tell_place(home: Path) -> list[str]:
@@ -113,7 +126,7 @@ def _tell_place(home: Path) -> list[str]:
             return [f"The key is gone ({home / 'key.json'}). `off` still works, and `on` doesn't. If you have no copy "
                     f"of the key: {switch.AGAIN.format(home)}."]
         return [f"The switch lies at {cfg['source']}, and the key is on another computer. Only there `on` "
-                "turns it on. `off` stops the agents of this computer and no others, and `on` lifts that again."]
+                "turns it on. `off` stops your agents on this computer and no others, and `on` lifts that again."]
     if cfg["source"] == str(home / "switch.jwt"):
         return []
     return [f"The switch lies at {cfg['source']}, and the key is on this computer.", *_tell_follow(cfg)]
@@ -149,16 +162,19 @@ def off(ctx: CliContext, args) -> CliResult:
         cfg, only_here = switch.off(home)
         lines = ["Off. An agent that asks this switch is refused at its next action."]
         if only_here:
-            lines = [f"Off on this computer only: {only_here}.",
+            lines = [f"Off for your user on this computer only: {only_here}.",
                      'Other computers that obey this switch go on. To stop them too, put the "off" file from your '
                      f"phone at {cfg['source']}, or write any other text into the file there."]
-        lines += [STAYS, *_tell_agents(ctx, home),
+        agents, all_stop = _tell_agents(ctx, home)
+        lines += [STAYS, *agents,
                   "A command that is already running goes on. `hermes pause` also holds the timers and the board."]
         if not only_here and not switch.has_key(home):
             lines += _tell_place(home)
         if switch.is_web(cfg["source"]) and not only_here:
             lines.append(f"For the other computers, upload {home / 'switch.jwt'} to {cfg['source']}")
-        return lines, 1 if only_here else 0
+        if not all_stop:
+            lines.insert(1, "NOT EVERY AGENT STOPS FOR SURE, see below.")
+        return lines, 1 if only_here or not all_stop else 0
     return _answer(act)
 
 
@@ -170,7 +186,7 @@ def on(ctx: CliContext, args) -> CliResult:
     def act(home):
         if not (switch.has_key(home) or args["at"] or args["for"] or args["forget_old"]) and switch.lift(home):
             lines, status = _tell_state(ctx, home)
-            return ["The `off` typed on this computer is lifted. Now the switch itself counts:", *lines], status
+            return ["The `off` that you typed here is lifted. Now the switch itself counts:", *lines], status
         old = switch.config(home)["source"]
         cfg = switch.on(home, args["at"], switch.seconds(args["for"]) if args["for"] else None, args["forget_old"])
         first = 'The new "on" is ready. It counts when it is uploaded.' if switch.is_web(cfg["source"]) else \
@@ -178,7 +194,8 @@ def on(ctx: CliContext, args) -> CliResult:
         moved = ["The old place says off now. Run `follow` on each computer that reads it."] \
             if old not in (cfg["source"], str(home / "switch.jwt")) and not args["forget_old"] else []
         there = [] if cfg["source"] == str(home / "switch.jwt") else \
-            ["A computer where somebody typed `off` stays off until `on` is typed there too."]
+            ["Where somebody typed `off` on another computer, it stays off until they type `on` there."]
+        there += [two] if (two := switch.elsewhere(home)) else []
         return [first, *moved, *there, *_tell_round(home, cfg)], 0
     return _answer(act)
 

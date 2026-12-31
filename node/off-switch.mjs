@@ -11,7 +11,9 @@
 // Which file is newer is never decided by a clock. Every "on" starts a new round and comes with its own "off" file for
 // the phone. Inside a round, "off" beats "on", whenever either was signed. So the "off" made at setup beats the "on" of
 // its round, no old "on" can undo it, and the owner gets back on by starting the next round.
-import { createHash, createPrivateKey, createPublicKey, generateKeyPairSync, sign, verify } from "node:crypto";
+import {
+  createHash, createPrivateKey, createPublicKey, generateKeyPairSync, randomBytes, sign, verify,
+} from "node:crypto";
 import fs from "node:fs";
 import { homedir } from "node:os";
 import path from "node:path";
@@ -24,6 +26,7 @@ export const RETRY = 10; // seconds between two attempts while the address doesn
 export const TIMEOUT = 4; // seconds the whole fetch may take
 export const OFF_WAIT = 1; // seconds for the first try to find a new "on" after an "off"; a second try gets TIMEOUT
 const LIMIT = 65536; // bytes; a switch file has about 400
+const SHARED = 0o644; // the switch itself is for everybody to read, and nothing in it is secret
 
 /** The same folder for every agent and every command of a user, and nothing can name another one. A tool that is at
  *  work doesn't see a variable that you set in your terminal, so `off` could write to one folder while the tool reads
@@ -34,26 +37,40 @@ const b64 = (v) => Buffer.from(v).toString("base64url");
 const isWeb = (source) => /^https?:/i.test(source);
 const when = (t) => new Date(t * 1000).toLocaleString("sv-SE").slice(0, 16);
 
-/** The file behind a link, so that writing keeps the link. */
-const behind = (file) =>
-  (fs.lstatSync(file, { throwIfNoEntry: false })?.isSymbolicLink() ? fs.realpathSync(file) : file);
+/** Writing keeps a link. But somebody may have put a link to another file in the place of the shared switch. Then the
+ *  link itself is replaced, and the other file stays as it is. */
+function behind(file, mode) {
+  if (!fs.lstatSync(file, { throwIfNoEntry: false })?.isSymbolicLink()) return file;
+  const there = fs.realpathSync(file);
+  if (mode === SHARED) {
+    try {
+      const text = readDisk(there);
+      if (text !== "" && !isSwitch(text)) return file;
+    } catch (e) { if (e instanceof Wrong) return file; throw e; }
+  }
+  return there;
+}
 
-let writes = 0;
-/** Write a whole file. `sure`: it is still there when the power goes a moment later. */
+/** Write a whole file. `sure`: it is still there when the power goes a moment later.
+ *
+ *  Others may be able to write to the folder. So the new file has a name that nobody can guess, and it is opened only
+ *  if nothing lies there, not even a link. */
 function put(name, text, mode = 0o600, sure = true) {
-  const file = behind(name);
-  const tmp = `${file}.${process.pid}-${++writes}.tmp`;
-  const fd = fs.openSync(tmp, "w", mode);
+  const file = behind(name, mode);
+  const tmp = `${file}.${randomBytes(8).toString("hex")}.tmp`;
+  const fd = fs.openSync(tmp, "wx", mode);
   try {
-    fs.writeFileSync(fd, text);
-    try { fs.fchmodSync(fd, mode); } catch { /* a umask of 077 would hide the shared file from those who read it */ }
-    if (sure) {
-      try { fs.fsyncSync(fd); } catch (e) { // some network disks don't know it
-        if (!["EINVAL", "ENOTSUP", "ENOSYS"].includes(e.code)) throw e;
+    try {
+      fs.writeFileSync(fd, text);
+      try { fs.fchmodSync(fd, mode); } catch { /* a umask of 077 would hide the shared file from those who read it */ }
+      if (sure) {
+        try { fs.fsyncSync(fd); } catch (e) { // some network disks don't know it
+          if (!["EINVAL", "ENOTSUP", "ENOSYS"].includes(e.code)) throw e;
+        }
       }
-    }
-  } finally { fs.closeSync(fd); }
-  fs.renameSync(tmp, file); // a reader sees the old file or the new one, never half of one
+    } finally { fs.closeSync(fd); }
+    fs.renameSync(tmp, file); // a reader sees the old file or the new one, never half of one
+  } catch (e) { fs.rmSync(tmp, { force: true }); throw e; }
   if (sure) syncFolder(path.dirname(file));
 }
 
@@ -173,11 +190,16 @@ function open(text, cfg, now) {
 // run at the same moment can't make each other forget an "off".
 const rank = ({ round, off }) => 2 * round + (off ? 1 : 0);
 function lastSeen(home) {
-  let last = { round: 0, off: false };
-  for (const name of fs.readdirSync(path.join(home, "seen"))) {
+  let last = { round: 0, off: false }, names;
+  try { names = fs.readdirSync(path.join(home, "seen")); } catch (e) {
+    if (e.code !== "ENOENT") throw e;
+    throw new Error(`the folder ${path.join(home, "seen")} is missing. With the key on this computer, type \`on\`. ` +
+      "Without it, run the `follow` line again, which `status` prints on the computer with the key");
+  }
+  for (const name of names) {
     const m = /^(\d+)-(on|off)$/.exec(name);
     const it = m && { round: Number(m[1]), off: m[2] === "off" };
-    if (it && rank(it) > rank(last)) last = it;
+    if (it && it.round < NO_ROUND && rank(it) > rank(last)) last = it;
   }
   return last;
 }
@@ -187,23 +209,46 @@ const remember = (home, it) => touch(seenFile(home, it));
 // "I said off here, so it stays off here until I say on here." An `off` that was typed on this computer is an empty
 // file of its own. No switch file from anywhere lifts it, whatever its round, so it doesn't matter what this computer
 // has or hasn't read of the switch at that moment.
+//
+// An agent with version 0.1 doesn't know that file. For it there is an "off" of a round that no switch can have. It
+// takes that for the newest thing seen and stops too. With the key here it isn't needed, because 0.1 goes by the
+// round's own "off", and 0.1's `on` would count on from it.
+const NO_ROUND = 2 ** 53;
 const heldFile = (home) => path.join(home, "held");
+function hold(home) {
+  touch(heldFile(home));
+  const p = paths(home);
+  if (!fs.existsSync(p.key) && fs.existsSync(p.seen)) remember(home, { round: NO_ROUND, off: true });
+}
 const held = (home) => fs.lstatSync(heldFile(home), { throwIfNoEntry: false });
 
 /** Take back the `off` that was typed on this computer. What the switch itself says counts again. */
 export function lift({ home = defaultHome() } = {}) {
   if (!held(home)) return false;
+  fs.rmSync(seenFile(home, { round: NO_ROUND, off: true }), { force: true });
   fs.unlinkSync(heldFile(home));
   return true;
 }
 
 const NO_SWITCH = (home) =>
   moved(home) ?? `there is no switch in ${home} yet, its owner makes one with: off-switch init`;
-/** What to tell somebody whose switch is where OFF_SWITCH_HOME said, which version 0.1 went by. */
+/** The switch that OFF_SWITCH_HOME points to, when there is one. Version 0.1 went by it. */
+function otherFolder(home) {
+  const old = process.env.OFF_SWITCH_HOME;
+  return old && real(path.resolve(old)) !== real(path.resolve(home)) && fs.existsSync(path.join(old, "config.json"))
+    ? old : undefined;
+}
+/** What to say when there are two switches, this one and the one that OFF_SWITCH_HOME points to. */
+function elsewhere(home) {
+  const old = otherFolder(home);
+  return old && `OFF_SWITCH_HOME points to another switch, in ${old}. This command doesn't touch it. A tool that ` +
+    "still has version 0.1 may obey that one, and goes on. Update it, start it again, and delete that folder.";
+}
+/** What to say when the only switch is where OFF_SWITCH_HOME points. */
 function moved(home) {
-  const old = process.env.OFF_SWITCH_HOME, config = old && path.join(old, "config.json");
-  if (!old || path.resolve(old) === path.resolve(home) || !fs.existsSync(config)) return undefined;
-  const inside = JSON.parse(fs.readFileSync(config, "utf8")).source === path.join(old, "switch.jwt");
+  const old = otherFolder(home);
+  if (!old) return undefined;
+  const inside = ownFile(path.join(old, "config.json"), goodConfig).source === path.join(old, "switch.jwt");
   return `your switch is in ${old}, where OFF_SWITCH_HOME points. That is not read any more. ` +
     `Move the folder to ${home}` +
     (inside ? `, then type: off-switch on --at ${path.join(home, "switch.jwt")} --forget-old` : "");
@@ -216,10 +261,8 @@ const reason = (e) => (e.name === "TimeoutError" ? "it is too slow" : e.cause?.c
 const stop = (code, why) => ({ go: false, code, why });
 
 async function decide(home, now, fresh) {
-  let cfg;
-  try { cfg = JSON.parse(fs.readFileSync(path.join(home, "config.json"), "utf8")); } catch (e) {
-    return stop("no-switch", e.code === "ENOENT" ? NO_SWITCH(home) : `config.json: ${e.message}`);
-  }
+  if (!fs.existsSync(paths(home).config)) return stop("no-switch", NO_SWITCH(home));
+  const cfg = configOf(home);
   const cacheFile = path.join(home, "cache.json");
   let last = {};
   try { last = JSON.parse(fs.readFileSync(cacheFile, "utf8")); } catch { /* the first check has none */ }
@@ -338,10 +381,22 @@ export function signFile(key, sub, round, off, exp) {
 const paths = (home) => Object.fromEntries(
   ["key.json", "config.json", "off.jwt", "switch.jwt", "seen"].map((n) => [n.split(".")[0], path.join(home, n)]));
 
+/** key.json or config.json. `good` looks at what is in it. */
+function ownFile(file, good) {
+  const text = fs.readFileSync(file, "utf8");
+  try {
+    const data = JSON.parse(text);
+    if (good(data)) return data;
+  } catch { /* said below */ }
+  throw new Error(`${file} is damaged. Put a good copy of it back. If you have none: ${AGAIN(path.dirname(file))}`);
+}
+const goodConfig = (c) => typeof c.source === "string" && bytesOf(c.key).length === 32 && Number.isInteger(c.round);
+const goodKey = (k) => bytesOf(k.d).length === 32 && bytesOf(k.x).length === 32;
+
 function configOf(home) {
   const { config } = paths(home);
   if (!fs.existsSync(config)) throw new Error(NO_SWITCH(home));
-  return JSON.parse(fs.readFileSync(config, "utf8"));
+  return ownFile(config, goodConfig);
 }
 
 function ownerFiles(home) {
@@ -350,7 +405,7 @@ function ownerFiles(home) {
     throw new Error("only the computer with the owner's key can do this, and the key is not here " +
       `(${p.key}). If it is lost: ${AGAIN(home)}`);
   }
-  return { key: JSON.parse(fs.readFileSync(p.key, "utf8")), cfg };
+  return { key: ownFile(p.key, goodKey), cfg };
 }
 
 /** Where the owner's commands write the current file. For a web address that is a copy to upload. */
@@ -360,9 +415,9 @@ function newRound(home, key, source, round, exp) {
   const p = paths(home);
   const cfg = { source, key: key.x, round };
   const sub = nameOf(source, key.x);
-  put(p.off, signFile(key, sub, round, true), 0o644);
+  put(p.off, signFile(key, sub, round, true), SHARED);
   put(p.config, JSON.stringify(cfg));
-  put(target(p, cfg), signFile(key, sub, round, false, exp), 0o644);
+  put(target(p, cfg), signFile(key, sub, round, false, exp), SHARED);
   return cfg;
 }
 
@@ -376,7 +431,7 @@ function makeFolder(home) {
 async function leave(home, cfg) {
   const p = paths(home);
   try {
-    if (!isWeb(cfg.source)) return put(cfg.source, fs.readFileSync(p.off, "utf8"), 0o644);
+    if (!isWeb(cfg.source)) return put(cfg.source, fs.readFileSync(p.off, "utf8"), SHARED);
     if ((await check({ home, fresh: true, far: true })).code === "off") return undefined;
   } catch { /* said below */ }
   throw new Error(`computers that follow ${cfg.source} would go on and never see an "off" again. Switch it off first ` +
@@ -401,6 +456,10 @@ export async function init({ home = defaultHome(), where } = {}) {
 
 export async function on({ home = defaultHome(), where, seconds, forgetOld = false } = {}) {
   const { key, cfg } = ownerFiles(home);
+  if (!fs.existsSync(paths(home).seen)) { // what was seen is lost, so it stays off until the new round is there
+    hold(home);
+    makeFolder(home);
+  }
   const source = where ? newPlace(home, where) : cfg.source;
   if (where || !isWeb(source)) await leaveOthers(source, key.x);
   if (source !== cfg.source && !forgetOld) await leave(home, cfg);
@@ -416,18 +475,24 @@ export async function on({ home = defaultHome(), where, seconds, forgetOld = fal
  *  when the round began, so it needs no key. A computer that only follows has no such file, and stops itself. */
 export function off({ home = defaultHome() } = {}) {
   const p = paths(home);
-  if (fs.existsSync(p.config)) touch(heldFile(home));
-  const cfg = configOf(home);
+  if (!fs.existsSync(p.config)) throw new Error(NO_SWITCH(home));
+  touch(heldFile(home));
   makeFolder(home);
+  hold(home);
+  let cfg;
+  try { cfg = configOf(home); } catch (e) {
+    throw new Error(`the agents here are stopped, and those on other computers may go on, because ${e.message}`);
+  }
   if (!fs.existsSync(p.off) && !fs.existsSync(p.key)) {
     return { ...cfg, onlyHere: 'the "off" file for the others is on the computer with the key' };
   }
-  remember(home, { round: cfg.round, off: true }); // after the next `on`, the old "on" at a web address stays old
+  // After the next `on`, the old "on" that is still at a web address stays old.
+  remember(home, { round: Math.max(cfg.round, lastSeen(home).round), off: true });
   try {
     if (!fs.existsSync(p.off)) {
-      put(p.off, signFile(ownerFiles(home).key, nameOf(cfg.source, cfg.key), cfg.round, true), 0o644);
+      put(p.off, signFile(ownerFiles(home).key, nameOf(cfg.source, cfg.key), cfg.round, true), SHARED);
     }
-    put(target(p, cfg), fs.readFileSync(p.off, "utf8"), 0o644);
+    put(target(p, cfg), fs.readFileSync(p.off, "utf8"), SHARED);
   } catch (e) { return { ...cfg, onlyHere: `${cfg.source} can't be written (${e.message})` }; }
   return cfg;
 }
@@ -440,12 +505,14 @@ export function follow({ home = defaultHome(), where, key, round = 1 }) {
   if (Buffer.from(key ?? "", "base64url").length !== 32) throw new Error("that is not a public key of a switch");
   if (!Number.isSafeInteger(round) || round < 1) throw new Error("the round is a number from 1 up");
   const cfg = { source: place(where), key, round };
-  const old = fs.existsSync(p.config) ? JSON.parse(fs.readFileSync(p.config, "utf8")) : undefined;
+  let old;
+  try { old = configOf(home); } catch { /* none, or a damaged one: then what was seen stays */ }
   if (old && old.key !== key) { // another owner's rounds, and their "off"
     for (const file of [p.seen, p.off]) fs.rmSync(file, { recursive: true, force: true });
   }
   makeFolder(home);
   put(p.config, JSON.stringify(cfg));
+  if (held(home)) hold(home);
   if (round > lastSeen(home).round) remember(home, { round, off: false });
   return cfg;
 }
@@ -464,8 +531,10 @@ const USAGE = `The owner's off switch for their own agent.
 A place is an https address or a file, for example in a folder that your devices share.
 Everything is kept in ${defaultHome()}.`;
 
-const STAYS = "It stays off here until somebody types `off-switch on` on this computer. An \"on\" from anywhere else " +
-  "doesn't lift it.";
+// "This computer" is always one user of it, because the folder is in the user's home folder.
+const STAYS = "It stays off until you type `off-switch on` here, as the same user. An \"on\" from anywhere else " +
+  "doesn't lift it. Agents of other users of this computer aren't touched by what you type here.";
+const tellTwo = (home) => { if (elsewhere(home)) console.log(elsewhere(home)); };
 
 function option(args, name) {
   const i = args.indexOf(name);
@@ -503,7 +572,7 @@ function tellPlace(home) {
       `key: ${AGAIN(home)}.`);
   } else if (!key) {
     console.log(`The switch lies at ${cfg.source}, and the key is on another computer. Only there ` +
-      "`on` turns it on. `off` stops the agents of this computer and no others, and `on` lifts that again.");
+      "`on` turns it on. `off` stops your agents on this computer and no others, and `on` lifts that again.");
   } else if (cfg.source !== p.switch) {
     console.log(`The switch lies at ${cfg.source}, and the key is on this computer.`);
     tellFollow(cfg);
@@ -526,7 +595,7 @@ async function main([command, ...args]) {
     }
     case "on": {
       if (!fs.existsSync(paths(home).key) && !at && !time && !forgetOld && lift({ home })) {
-        console.log("The `off` typed on this computer is lifted. Now the switch itself counts:");
+        console.log("The `off` that you typed here is lifted. Now the switch itself counts:");
         return main(["status"]);
       }
       const old = configOf(home).source;
@@ -535,13 +604,14 @@ async function main([command, ...args]) {
       const left = ![cfg.source, paths(home).switch].includes(old) && !forgetOld;
       if (left) console.log("The old place says off now. Run `follow` on each computer that reads it.");
       if (cfg.source !== paths(home).switch) {
-        console.log("A computer where somebody typed `off` stays off until `on` is typed there too.");
+        console.log("Where somebody typed `off` on another computer, it stays off until they type `on` there.");
       }
+      tellTwo(home);
       return tellRound(home, cfg);
     }
     case "off": {
       const cfg = off({ home });
-      console.log(`Off${cfg.onlyHere ? ` on this computer only: ${cfg.onlyHere}` : ""}.`);
+      console.log(`Off${cfg.onlyHere ? ` for your user on this computer only: ${cfg.onlyHere}` : ""}.`);
       if (cfg.onlyHere) {
         process.exitCode = 1;
         console.log('Other computers that obey this switch go on. To stop them too, put the "off" file from your ' +
@@ -549,6 +619,7 @@ async function main([command, ...args]) {
       }
       console.log("An agent on this computer is refused at its next action, if its tool asks this switch.");
       console.log(STAYS);
+      tellTwo(home);
       if (!cfg.onlyHere && !fs.existsSync(paths(home).key)) tellPlace(home);
       if (isWeb(cfg.source) && !cfg.onlyHere) {
         console.log(`For the others, upload ${paths(home).switch}\nto ${cfg.source}`);
@@ -566,6 +637,7 @@ async function main([command, ...args]) {
       console.log(`${verdict.go ? "go" : "stop"}: ${verdict.why}`);
       if (command !== "check" && held(home)) console.log(STAYS);
       process.exitCode = verdict.go ? 0 : 1;
+      if (command !== "check" && verdict.code !== "no-switch") tellTwo(home);
       if (command !== "check" && !["no-switch", "error"].includes(verdict.code)) tellPlace(home);
       return;
     }

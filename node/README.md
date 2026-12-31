@@ -72,8 +72,9 @@ first, or `--forget-old` if nobody else reads it.
 isn't copied, so those computers can obey the switch and can't turn it on. If you type `init` there by mistake, with the
 same file or address, it is refused.
 
-**An `off` stays until `on` is typed on the same computer.** An "on" from anywhere else doesn't lift it. On a computer
-without the key, `off` stops only the agents there, and says so. `on` lifts it there again, and then the switch counts.
+**An `off` stays until the same user types `on` on the same computer.** An "on" from anywhere else doesn't lift it. On a
+computer without the key, `off` stops only the agents of your user there, and says so. `on` lifts it there again, and
+then the switch counts. Another user on the same computer counts as another computer.
 
 **If you lose the key**, `off` still works on the computer that had it, and `on` doesn't. Delete `~/.off-switch` and the
 file at the shared place, then start again with `init`.
@@ -86,7 +87,7 @@ that can be five minutes more. A check takes less than a millisecond inside open
 ## When it stops the agent
 
 - The file says "off".
-- Somebody typed `off` on this computer, and nobody has typed `on` there since.
+- Your user typed `off` on this computer, and hasn't typed `on` there since.
 - What lies there isn't signed with your key, or it is for another switch. A photo or a folder is such a case. This
   stops at once.
 - The file is an "on" from before the last file this computer saw.

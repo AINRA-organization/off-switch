@@ -462,7 +462,7 @@ test("an off typed here stays until on is typed here", async (t) => {
       for (const act of between) { await acts[act]({ home: owner }); upload(); }
       const said = await run([cli, "off"], { env: envOf(far) });
       assert.equal(said.code, 1);
-      assert.match(said.stdout, /on this computer only.*[^]*go on[^]*stays off here until/);
+      assert.match(said.stdout, /for your user on this computer only.*[^]*go on[^]*stays off until you[^]*other users/);
       for (const later of [1, 31, 400]) stops(await check({ home: far, now: T + later }), "off");
       off({ home: owner });
       await on({ home: owner });
@@ -474,6 +474,84 @@ test("an off typed here stays until on is typed here", async (t) => {
       assert.match((await run([cli, "on"], { env: envOf(far) })).stdout, /is lifted[^]*go: on/);
       assert.equal((await check({ home: far, now: Date.now() / 1000 })).go, true);
     }
+  }
+});
+
+test("a tool with version 0.1 stops too", async (t) => {
+  let source;
+  try {
+    source = execFileSync("git", ["-C", import.meta.dirname, "show",
+      "d2c94aebb4b53a6b6f372e0b1bd41fd47a2baf4c:node/off-switch.mjs"], { stdio: ["ignore", "pipe", "ignore"] });
+  } catch { return t.skip("needs the history of the repository"); }
+  const file = path.join(folder(t), "old.mjs");
+  fs.writeFileSync(file, source);
+  const old = await import(pathToFileURL(file).href);
+  const owner = home(t), far = home(t), site = await web(t);
+  const cfg = await init({ home: owner, where: site.url });
+  site.body = text(owner, "switch.jwt");
+  follow({ home: far, where: cfg.source, key: cfg.key, round: cfg.round });
+  assert.equal((await old.check({ home: far, now: T })).go, true);
+  off({ home: far }); // no key here
+  for (const later of [1, 31, 200]) {
+    assert.match((await old.check({ home: far, now: T + later })).why, /switched off by its owner/);
+  }
+  lift({ home: far });
+  assert.equal((await old.check({ home: far, now: T + 202 })).go, true);
+  assert.equal((await check({ home: far, now: T + 202 })).go, true);
+});
+
+test("a planted link costs nobody a file", async (t) => {
+  if (process.platform === "win32") return;
+  const h = home(t), dir = folder(t), secret = path.join(folder(t), "secret"), place = path.join(dir, "s.jwt");
+  fs.writeFileSync(secret, "my secret", { mode: 0o600 });
+  await init({ home: h, where: place });
+  const untouched = () =>
+    assert.deepEqual([fs.readFileSync(secret, "utf8"), fs.statSync(secret).mode & 0o777], ["my secret", 0o600]);
+  for (let n = 0; n < 300; n++) fs.symlinkSync(secret, `${place}.${process.pid}-${n}.tmp`); // the names of version 0.1
+  const { openSync } = fs, flags = new Set();
+  fs.openSync = (f, how, ...more) => {
+    if (String(f).endsWith(".tmp")) flags.add(how);
+    return openSync(f, how, ...more);
+  };
+  t.after(() => { fs.openSync = openSync; });
+  assert.equal(off({ home: h }).onlyHere, undefined);
+  untouched();
+  assert.deepEqual([...flags], ["wx"]); // only if nothing lies there, not even a link
+  fs.rmSync(place);
+  fs.symlinkSync(secret, place); // and in the place of the switch itself
+  assert.equal(off({ home: h }).onlyHere, undefined);
+  untouched();
+  assert.equal(fs.lstatSync(place).isSymbolicLink(), false);
+  assert.equal(fs.readFileSync(place, "utf8"), text(h, "off.jwt"));
+});
+
+test("damaged and missing files, and two switches: the command says what to do", async (t) => {
+  const cli = path.join(DIR, "off-switch.mjs");
+  for (const name of ["config.json", "key.json"]) {
+    for (const bad of ["", "{", "[]", "null", '{"x":1}']) {
+      const h = home(t);
+      await init({ home: h });
+      fs.writeFileSync(path.join(h, name), bad);
+      await assert.rejects(on({ home: h }), new RegExp(`${name} is damaged. Put a good copy.*delete the folder`));
+      if (name === "config.json") assert.throws(() => off({ home: h }), /agents here are stopped.*is damaged/);
+      else assert.equal(off({ home: h }).onlyHere, undefined);
+      assert.equal((await check({ home: h })).go, false);
+    }
+  }
+  const h = home(t), far = home(t), other = home(t), where = path.join(folder(t), "s.jwt");
+  let cfg = await init({ home: h, where });
+  follow({ home: far, where, key: cfg.key, round: cfg.round });
+  for (const one of [h, far]) {
+    fs.rmSync(path.join(one, "seen"), { recursive: true });
+    assert.match((await check({ home: one })).why, /seen is missing.*type `on`.*`follow` line again/);
+  }
+  cfg = await on({ home: h });
+  follow({ home: far, where, key: cfg.key, round: cfg.round });
+  for (const one of [h, far]) assert.equal((await check({ home: one })).go, true);
+  await init({ home: other });
+  for (const command of ["status", "off", "on"]) {
+    const said = await run([cli, command], { env: { ...envOf(h), OFF_SWITCH_HOME: other } });
+    assert.ok(said.stdout.includes(`points to another switch, in ${other}`), said.stdout + said.stderr);
   }
 });
 

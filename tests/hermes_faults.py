@@ -2,7 +2,7 @@
 """Is every rule of the Hermes plugin really tested? Takes one out at a time, in a copy, and wants its test to fail.
 
 Run: python3 tests/hermes_faults.py
-The last five need the Python of a Hermes installation and are skipped without it."""
+The last six need the Python of a Hermes installation and are skipped without it."""
 
 import importlib.util
 import os
@@ -15,6 +15,7 @@ from pathlib import Path
 
 KIT = Path(__file__).resolve().parent.parent
 RULES, PLUGIN = "hermes_switch_test.Rules.", "hermes_plugin_test.Gates."
+HOLDS = '        _touch(home / "held")\n        _make_folder(home)\n        _hold(home)\n'
 # (the rule that is taken out, the file, what is replaced, by what, the test that must fail)
 FAULTS = [
     ("off stops", "switch.py", "    if it.off:\n", "    if False:\n", RULES + "test_off_stops"),
@@ -44,7 +45,7 @@ FAULTS = [
      RULES + "test_web_copy_is_used_for_thirty_seconds"),
     ("an address that is down isn't asked each time", "switch.py", 'young(last.get("tried"), RETRY)', "False",
      RULES + "test_address_that_is_down_is_asked_every_ten_seconds"),
-    ("the owner's own off counts at once", "switch.py", '        _touch(home / "held")\n', "        pass\n",
+    ("the owner's own off counts at once", "switch.py", HOLDS, "        _make_folder(home)\n",
      RULES + "test_own_off_counts_before_the_upload"),
     ("nobody waits longer than they should", "switch.py", "return answer.result(wait)", "return answer.result(30)",
      RULES + "test_after_an_off_a_slow_address_holds_nobody_up"),
@@ -68,23 +69,44 @@ FAULTS = [
      RULES + "test_a_second_owner_does_not_write_over_the_first"),
     ("on doesn't fight another owner", "switch.py", "if where or not is_web(source):", "if where:",
      RULES + "test_a_second_owner_does_not_write_over_the_first"),
-    ("off without a key stops this computer", "switch.py", '        _touch(home / "held")\n', "        pass\n",
+    ("off without a key stops this computer", "switch.py", HOLDS, "        _make_folder(home)\n",
      RULES + "test_off_works_without_the_key"),
     ("no other computer lifts an off", "switch.py", "if since is not None:",
      "if since is not None and not _decide(home, now, True).go:",
      RULES + "test_off_typed_here_stays_until_on_is_typed_here"),
+    ("an agent with 0.1 stops too", "switch.py", "        _touch(home / \"seen\" / Seen(NO_ROUND, True).name)\n",
+     "        pass\n", RULES + "test_an_agent_with_version_01_stops_too"),
+    ("and goes on after an on", "switch.py", "Seen(NO_ROUND, True).name).unlink(missing_ok=True)",
+     '"x").unlink(missing_ok=True)', RULES + "test_an_agent_with_version_01_stops_too"),
+    ("a follow keeps the off for 0.1", "switch.py", "    if is_held(home):\n        _hold(home)\n", "",
+     RULES + "test_an_agent_with_version_01_stops_too"),
+    ("an old plugin is named", "switch.py", "< (0, 2) if m", "< (0, 0) if m",
+     RULES + "test_status_names_an_old_plugin"),
+    ("a new file is new", "switch.py", "os.O_CREAT | os.O_EXCL, mode)", "os.O_CREAT, mode)",
+     RULES + "test_a_planted_link_costs_nobody_a_file"),
+    ("a name can't be guessed", "switch.py", "{secrets.token_hex(8)}", "{os.getpid()}-1",
+     RULES + "test_a_planted_link_costs_nobody_a_file"),
+    ("a link to another file isn't followed", "switch.py", "    if mode == SHARED:\n", "    if False:\n",
+     RULES + "test_a_planted_link_costs_nobody_a_file"),
+    ("two switches are named", "switch.py", "    return old and (f", "    return None and (f",
+     RULES + "test_two_switches_are_named"),
+    ("a damaged file says what to do", "switch.py", "{file} is damaged. Put", "{file} is bad. Put",
+     RULES + "test_a_damaged_file_says_what_to_do"),
+    ("a lost memory lets nothing go", "switch.py", "stays off until the new round is there\n        _hold(home)\n",
+     "stays off until the new round is there\n", RULES + "test_on_and_follow_work_when_the_memory_is_gone"),
     ("on lifts the off typed here", "switch.py", "    lift(home)\n    return cfg", "    return cfg",
      RULES + "test_off_stops"),
-    ("the switched off on is old after the next on", "switch.py", 'Seen(cfg["round"], True))', 'Seen(1, False))',
+    ("the switched off on is old after the next on", "switch.py",
+     'Seen(max(cfg["round"], _last_seen(home).round), True)', "Seen(1, False)",
      RULES + "test_own_off_counts_before_the_upload"),
     ("only the address says that it says off", "switch.py", "fresh=True, far=True", "fresh=True",
      RULES + "test_a_web_address_that_does_not_say_off_yet_is_not_left"),
     ("no variable names another folder", "switch.py", '    return Path.home() / ".off-switch"',
      '    return Path(os.environ.get("OFF_SWITCH_HOME") or Path.home() / ".off-switch")',
      RULES + "test_no_variable_names_another_folder"),
-    ("others can read the shared file", "switch.py", "            os.chmod(tmp, mode)", "            pass",
+    ("others can read the shared file", "switch.py", "                os.fchmod(fd, mode)", "                pass",
      RULES + "test_others_can_read_the_shared_file_whatever_the_umask"),
-    ("a file is on the disk first", "switch.py", "            _sync(f.fileno())", "            pass",
+    ("a file is on the disk first", "switch.py", "                _sync(fd)", "                pass",
      RULES + "test_what_the_owner_did_is_on_the_disk_before_it_has_its_name"),
     ("a name is on the disk", "switch.py", "    _sync_folder(file.parent)\n\n\n# ----", "\n\n# ----",
      RULES + "test_what_the_owner_did_is_on_the_disk_before_it_has_its_name"),
@@ -124,12 +146,12 @@ FAULTS = [
      RULES + "test_one_answer_for_whatever_lies_there"),
     ("yes is not a number", "switch.py", "type(v) in (int, float)", "isinstance(v, (int, float))",
      RULES + "test_one_answer_for_whatever_lies_there"),
-    ("a link stays", "switch.py", " if file.is_symlink() else file  #", " if False else file  #",
+    ("a link stays", "switch.py", "    return Path(real)\n", "    return file\n",
      RULES + "test_a_link_stays_and_another_file_is_kept"),
-    ("another file is kept", "switch.py", "if text and not _is_switch(text):", "if False:",
-     RULES + "test_a_new_place_costs_nobody_a_file"),
-    ("three words with dots are no switch", "switch.py", "text and not _is_switch(text)",
-     "text and not SHAPE.fullmatch(text)",
+    ("another file is kept", "switch.py", "if text and not _is_switch(text):\n        raise",
+     "if False:\n        raise", RULES + "test_a_new_place_costs_nobody_a_file"),
+    ("three words with dots are no switch", "switch.py", "text and not _is_switch(text):\n        raise",
+     "text and not SHAPE.fullmatch(text):\n        raise",
      RULES + "test_a_new_place_costs_nobody_a_file"),
     ("the own files are kept", "switch.py", 'if own in real.parents and real != own / "switch.jwt":', "if False:",
      RULES + "test_a_new_place_costs_nobody_a_file"),
@@ -161,7 +183,9 @@ FAULTS = [
     ("commands and agents read one folder", "switch.py", '    return Path.home() / ".off-switch"',
      '    return Path(os.environ.get("OFF_SWITCH_HOME") or Path.home() / ".off-switch")',
      PLUGIN + "test_commands_and_agents_read_the_same_folder"),
-    ("off says who won't stop", "__init__.py", 'lines += [STAYS, *_tell_agents(ctx, home),', 'lines += [STAYS,',
+    ("off ends with 1 when one goes on", "__init__.py", "1 if only_here or not all_stop", "1 if only_here",
+     PLUGIN + "test_status_and_off_name_an_agent_that_lost_the_plugin"),
+    ("off says who won't stop", "__init__.py", 'lines += [STAYS, *agents,', 'lines += [STAYS,',
      PLUGIN + "test_status_and_off_name_an_agent_that_lost_the_plugin"),
 ]
 

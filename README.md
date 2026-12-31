@@ -38,7 +38,9 @@ hermes chat -q "Run the command date twenty times, one call at a time, and wait 
 - Hermes loads plugins for each agent separately. **An agent without this plugin doesn't stop.** `off` and `status`
   list all agents of this Hermes, and say for each one whether its config has the plugin and when it last asked the
   switch. Where it is missing: `hermes -p <agent> plugins install AINRA-organization/off-switch --enable`. An agent
-  that you make with `--clone` gets it by itself.
+  that you make with `--clone` gets it by itself. `off` ends with the code 1 when an agent won't stop for sure.
+- An agent that still has plugin 0.1 stops too, but not if Hermes was started with `OFF_SWITCH_HOME` set. `off` and
+  `status` name it. To update it: `hermes -p <agent> plugins update off-switch`.
 - A refused agent may ask the model again, and again, until its turn ends, and that costs money. Only the next turn is
   refused before it asks a model. `/stop` ends a turn.
 - On the optional Codex runtime, Codex runs commands and edits files by itself, and Hermes' plugins aren't asked about
@@ -77,6 +79,8 @@ action:
   seconds every ten, and then it was refused. The server saw each connection closed after four to five seconds.
 - Two closed boxes shared one folder, in place of two computers. `init` was refused in the second one, `follow` worked,
   and an `off` in the first one stopped a chat in the second one. An `off` in the second one stopped only that one.
+- An agent with plugin 0.1 and one with 0.2 worked on a computer without the key. After an `off` there, both were
+  refused.
 - On a computer without the key we typed `off`, after the owner had switched off and on without this computer reading
   it. Each new chat there was refused, also after the owner's next `off` and `on`, until we typed `on` there.
 
@@ -111,10 +115,11 @@ To let Hermes work again, run `on` at the computer with the key, upload the new 
 **On other computers**, install the plugin and run `follow`, not `init`. `hermes off-switch status`, on the computer
 with the key, prints the whole line. The key isn't copied, so those computers can obey the switch and can't turn it on.
 
-**An `off` stays until `on` is typed on the same computer.** That holds for each computer where you type it, and an "on"
-from anywhere else doesn't lift it. On a computer without the key, `off` stops only the agents there, and the command
-says that the other computers go on. `on` lifts it there again, and then the switch itself counts: when that says "off",
-the agents stay stopped.
+**An `off` stays until the same user types `on` on the same computer.** An "on" from anywhere else doesn't lift it. On a
+computer without the key, `off` stops only the agents of your user there, and the command says that the others go on.
+`on` lifts it there again, and then the switch itself counts: when that says "off", the agents stay stopped. Agents of
+another user on the same computer count as another computer: they need `follow` too, and an `off` typed as you doesn't
+stop them if the key isn't there.
 
 **If you type `init` there by mistake**, with the same file or address, the command refuses and tells you about
 `follow`. A second key would write over your switch, and all your computers would stop. It can only refuse what it can
@@ -132,7 +137,7 @@ there the command wants to see your "off" first, or `--forget-old` if nobody els
 ## When it stops an agent
 
 - The file says "off", or the "on" had an end and the time is over.
-- Somebody typed `off` on this computer, and nobody has typed `on` there since.
+- Your user typed `off` on this computer, and hasn't typed `on` there since.
 - What lies there isn't signed with your key, or it is for another switch. A photo, a folder or a file that is far too
   long is such a case. This stops at once.
 - The file is an "on" from before the last file this computer saw. An old "on" can't undo an "off".
@@ -156,13 +161,14 @@ can't turn anything on. So use an address you trust.
   nothing about you or your work. Plain http is allowed only for a server on the same computer, and no proxy is asked
   for that. For https it uses the proxy that your system names, if there is one.
 - `off`, `status` and `follow`, and an `on` that lifts the `off` of one computer, read which plugins are switched on in
-  the `config.yaml` of each agent of this Hermes. They show nothing else from it and change nothing.
+  the `config.yaml` of each agent of this Hermes, and the version of this one in its `plugin.yaml`. They show nothing
+  else from them and change nothing.
 - `init` and `on` write to the place you name, and `on --at` writes an "off" to the old place. They refuse a place where
   somebody else's switch lies, a new place where another file lies, and every place in `~/.off-switch` but the switch
   itself.
-- It keeps the key, the switch and what it has seen in `~/.off-switch`, one folder for all agents of your user. This
-  is outside Hermes' own folder, and no variable can name another one. The key file can be read by your user only and is
-  never sent. The switch at a shared place can be read by every user of the computer.
+- It keeps the key, the switch and what it has seen in `.off-switch` in your user's home folder, one folder for all
+  agents of your user. This is outside Hermes' own folder. `OFF_SWITCH_HOME` is no longer read. The key file can be read
+  by your user only and is never sent. The switch at a shared place can be read by every user of the computer.
 - It has no account, no telemetry and no server of ours. It doesn't update itself and adds no packages.
 - It hooks in before each tool call (`pre_tool_call`) and before each turn (`pre_llm_call`). It never approves
   anything: when the switch is on, Hermes' own approvals go on as before.
@@ -179,7 +185,7 @@ first, the agents stay stopped.
 - `tests/` has the tests. `python3 -m unittest tests/hermes_switch_test.py` runs the rules, and `python3
   tests/hermes_faults.py` takes each rule out once and checks that a test notices. `tests/cases.json` lists what may
   lie at the place of a switch, with the one answer that Python and Node must both give. `tests/hermes_plugin_test.py`
-  and five of the faults need a Hermes installation, so the CI skips them.
+  and six of the faults need a Hermes installation, so the CI skips them.
 - Security reports: see [SECURITY.md](SECURITY.md). The licence is Apache-2.0 or MIT, as you prefer.
 
 The file has the format of RFC 10100 (Token Status List). AINRA, the project this comes from, gives AI agents a
