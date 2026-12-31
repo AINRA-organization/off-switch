@@ -1,0 +1,511 @@
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+//
+// The rules of the switch, one test each. test/faults.mjs breaks each rule once and wants its test to fail.
+import assert from "node:assert/strict";
+import { execFileSync, spawn } from "node:child_process";
+import fs from "node:fs";
+import http from "node:http";
+import net from "node:net";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { test } from "node:test";
+import { pathToFileURL } from "node:url";
+import { inflateSync } from "node:zlib";
+
+const DIR = process.env.OFF_SWITCH_DIR ?? path.join(import.meta.dirname, "..");
+const { check, follow, init, off, on, signFile, MAX_AGE, GRACE, RETRY } =
+  await import(pathToFileURL(path.join(DIR, "off-switch.mjs")).href);
+
+const T = 1_800_000_000;
+const folder = (t) => {
+  const dir = fs.mkdtempSync(path.join(tmpdir(), "off-switch-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  return dir;
+};
+const home = (t) => path.join(folder(t), "home");
+const keyOf = (h) => JSON.parse(fs.readFileSync(path.join(h, "key.json"), "utf8"));
+const stops = (verdict, code) => assert.deepEqual([verdict.go, verdict.code], [false, code]);
+const text = (h, name) => fs.readFileSync(path.join(h, name), "utf8");
+const claims = (jwt) => JSON.parse(Buffer.from(jwt.split(".")[1], "base64url"));
+
+/** A server that answers with bytes of its own choice, which need not be HTTP. */
+async function raw(t, answer) {
+  const open = new Set();
+  const server = net.createServer((socket) => {
+    open.add(socket);
+    socket.on("error", () => {});
+    socket.once("data", () => answer(socket));
+  });
+  await new Promise((r) => server.listen(0, "127.0.0.1", r));
+  t.after(() => { for (const s of open) s.destroy(); server.close(); });
+  return `http://127.0.0.1:${server.address().port}/switch.jwt`;
+}
+const drip = (socket) => {
+  socket.write("HTTP/1.1 200 OK\r\n");
+  const timer = setInterval(() => socket.write("X-A: a\r\n"), 300);
+  socket.on("close", () => clearInterval(timer));
+};
+const timed = async (f) => { const start = performance.now(); return [await f(), performance.now() - start]; };
+
+/** A web address somebody else could control: `site.body` is what it answers, `site.asked` who asked. */
+async function web(t, host = "127.0.0.1") {
+  const site = { body: "", status: 200, headers: {}, asked: [] };
+  const server = http.createServer((req, res) => {
+    site.asked.push(req);
+    if (site.silent) return;
+    res.writeHead(site.status, site.headers).end(site.body);
+  });
+  await new Promise((r) => server.listen(0, host, r));
+  t.after(() => { server.closeAllConnections(); server.close(); });
+  site.url = `http://${host}:${server.address().port}/switch.jwt`;
+  return site;
+}
+
+const run = (args, { env = {}, stdin = "" } = {}) => new Promise((done) => {
+  const p = spawn(process.execPath, args, { env: { ...process.env, ...env } });
+  let stdout = "", stderr = "";
+  p.stdout.on("data", (d) => (stdout += d));
+  p.stderr.on("data", (d) => (stderr += d));
+  p.on("close", (code) => done({ code, stdout, stderr }));
+  p.stdin.on("error", () => {});
+  p.stdin.end(stdin);
+});
+
+test("a new switch says go, and off stops it", async (t) => {
+  const h = home(t);
+  init({ home: h });
+  assert.equal((await check({ home: h })).code, "on");
+  off({ home: h });
+  const v = await check({ home: h });
+  assert.equal(v.go, false);
+  assert.match(v.why, /switched off by its owner \(first seen here \d{4}-/);
+});
+
+test("the file has the shape of RFC 10100", (t) => {
+  const h = home(t);
+  init({ home: h, where: "https://example.org/switch.jwt" });
+  const jwt = text(h, "switch.jwt").trim();
+  const head = JSON.parse(Buffer.from(jwt.split(".")[0], "base64url"));
+  assert.equal(head.typ, "statuslist+jwt");
+  assert.equal(head.alg, "EdDSA");
+  const c = claims(jwt);
+  assert.equal(c.sub, "https://example.org/switch.jwt");
+  assert.ok(Math.abs(c.iat - Date.now() / 1000) < 5 && c.ttl > 0);
+  assert.equal(c.status_list.bits, 1);
+  assert.deepEqual([...inflateSync(Buffer.from(c.status_list.lst, "base64url"))], [0]);
+  const o = claims(text(h, "off.jwt"));
+  assert.deepEqual([...inflateSync(Buffer.from(o.status_list.lst, "base64url"))], [1]);
+});
+
+test("a wrong signature stops at once", async (t) => {
+  const h = home(t);
+  init({ home: h });
+  const file = path.join(h, "switch.jwt");
+  assert.equal((await check({ home: h, now: T })).go, true);
+  const [a, , c] = fs.readFileSync(file, "utf8").split(".");
+  const claimed = { ...claims(fs.readFileSync(file, "utf8")), round: 9 };
+  const edited = Buffer.from(JSON.stringify(claimed)).toString("base64url");
+  fs.writeFileSync(file, `${a}.${edited}.${c}`);
+  stops(await check({ home: h, now: T + 1 }), "not-valid");
+  fs.writeFileSync(file, "off, please!");
+  stops(await check({ home: h, now: T + 2 }), "not-valid");
+});
+
+test("another key stops at once", async (t) => {
+  const mine = home(t), other = home(t);
+  const { source, key } = init({ home: mine });
+  init({ home: other });
+  const jwk = keyOf(other);
+  assert.equal((await check({ home: mine })).go, true);
+  // The stranger signs a perfect file for my switch, with their own key.
+  const sub = claims(text(mine, "switch.jwt")).sub;
+  fs.writeFileSync(source, signFile(jwk, sub, 1, false));
+  assert.notEqual(jwk.x, key);
+  stops(await check({ home: mine }), "not-valid");
+});
+
+test("a file of the owner's other switch stops", async (t) => {
+  const h = home(t);
+  const { source } = init({ home: h });
+  fs.writeFileSync(source, signFile(keyOf(h), "https://example.org/my-other-agent.jwt", 1, false));
+  assert.match((await check({ home: h })).why, /another switch/);
+});
+
+test("an old on doesn't undo an off, and a new on does", async (t) => {
+  const h = home(t);
+  const { source } = init({ home: h });
+  const old = fs.readFileSync(source);
+  assert.equal((await check({ home: h })).go, true);
+  fs.copyFileSync(path.join(h, "off.jwt"), source); // from the phone
+  stops(await check({ home: h }), "off");
+  fs.writeFileSync(source, old);
+  stops(await check({ home: h }), "older");
+  await on({ home: h });
+  assert.equal((await check({ home: h })).go, true);
+  fs.writeFileSync(source, old);
+  stops(await check({ home: h }), "older");
+});
+
+test("the off made at setup beats an on signed ten years later", async (t) => {
+  const h = home(t);
+  const { source } = init({ home: h });
+  const setup = claims(text(h, "off.jwt"));
+  const real = Date.now;
+  Date.now = () => real() + 10 * 365 * 86400_000; // or a computer whose clock is wrong
+  try { fs.writeFileSync(source, signFile(keyOf(h), setup.sub, setup.round, false)); } finally { Date.now = real; }
+  const later = fs.readFileSync(source);
+  assert.equal((await check({ home: h })).go, true);
+  fs.copyFileSync(path.join(h, "off.jwt"), source);
+  stops(await check({ home: h }), "off");
+  fs.writeFileSync(source, later);
+  stops(await check({ home: h }), "older");
+});
+
+test("the phone's old off still stops after a new on, for as long as it lies there", async (t) => {
+  const h = home(t);
+  const { source } = init({ home: h });
+  const phone = text(h, "off.jwt");
+  await on({ home: h });
+  const current = fs.readFileSync(source);
+  assert.equal((await check({ home: h })).go, true);
+  fs.writeFileSync(source, phone);
+  stops(await check({ home: h }), "off");
+  fs.writeFileSync(source, current);
+  assert.equal((await check({ home: h })).go, true);
+});
+
+test("unreadable for five minutes stops", async (t) => {
+  const h = home(t);
+  const { source } = init({ home: h });
+  assert.equal((await check({ home: h, now: T })).go, true);
+  fs.rmSync(source);
+  assert.equal((await check({ home: h, now: T + GRACE - 1 })).go, true);
+  stops(await check({ home: h, now: T + GRACE + 1 }), "unreadable");
+  assert.equal(GRACE, 300);
+});
+
+test("never read even once stops, and so does a clock that was set back", async (t) => {
+  const h = home(t);
+  const { source } = init({ home: h });
+  const file = fs.readFileSync(source);
+  fs.rmSync(source);
+  stops(await check({ home: h, now: T }), "unreadable");
+  fs.writeFileSync(source, file);
+  assert.equal((await check({ home: h, now: T })).go, true);
+  fs.rmSync(source);
+  stops(await check({ home: h, now: T - 3600 }), "unreadable");
+});
+
+test("from the web: one fetch in 30 seconds, and an off arrives with the next", async (t) => {
+  const h = home(t), site = await web(t);
+  init({ home: h, where: site.url });
+  site.body = text(h, "switch.jwt");
+  for (const s of [0, 1, 29]) assert.equal((await check({ home: h, now: T + s })).go, true);
+  assert.equal(site.asked.length, 1);
+  site.body = text(h, "off.jwt");
+  stops(await check({ home: h, now: T + MAX_AGE }), "off");
+  assert.equal(site.asked.length, 2);
+  assert.equal(MAX_AGE, 30);
+  assert.equal((await check({ home: h, now: T - 3600 })).go, false); // clock set back: ask again, don't trust the copy
+  assert.equal(site.asked.length, 3);
+});
+
+test("while the address is down it is asked every ten seconds at most", async (t) => {
+  const h = home(t), site = await web(t);
+  init({ home: h, where: site.url });
+  site.body = text(h, "switch.jwt");
+  await check({ home: h, now: T });
+  site.status = 503;
+  for (const s of [40, 41, 49]) assert.equal((await check({ home: h, now: T + s })).go, true);
+  assert.equal(site.asked.length, 2);
+  await check({ home: h, now: T + 40 + RETRY });
+  assert.equal(site.asked.length, 3);
+  stops(await check({ home: h, now: T + 301 }), "unreadable");
+});
+
+test("off on the owner's computer counts there before the upload", async (t) => {
+  const h = home(t), site = await web(t);
+  init({ home: h, where: site.url });
+  site.body = text(h, "switch.jwt");
+  assert.equal((await check({ home: h, now: T })).go, true);
+  off({ home: h });
+  assert.equal((await check({ home: h, now: T + 1 })).go, false);
+});
+
+test("an address that never answers holds an action up for seconds, not for ever", { timeout: 8000 }, async (t) => {
+  const h = home(t), site = await web(t);
+  init({ home: h, where: site.url });
+  site.silent = true;
+  stops(await check({ home: h }), "unreadable");
+});
+
+test("an address that sends one line at a time has one deadline for all of it", { timeout: 9000 }, async (t) => {
+  const h = home(t);
+  init({ home: h, where: await raw(t, drip) });
+  const [v, ms] = await timed(() => check({ home: h }));
+  stops(v, "unreadable");
+  assert.ok(ms < 5500, `${ms} ms`);
+});
+
+test("after an off, a slow address holds nobody up", { timeout: 9000 }, async (t) => {
+  const h = home(t);
+  init({ home: h, where: await raw(t, drip) });
+  off({ home: h });
+  const [v, ms] = await timed(() => check({ home: h }));
+  assert.equal(v.go, false);
+  assert.ok(ms < 2000, `${ms} ms`);
+});
+
+test("a new on arrives from a slow address after an off", { timeout: 9000 }, async (t) => {
+  const h = home(t);
+  let body = "", wait = 0;
+  const where = await raw(t, (socket) => setTimeout(() =>
+    socket.end(`HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n${body}`), wait));
+  init({ home: h, where });
+  body = text(h, "off.jwt");
+  stops(await check({ home: h, now: T }), "off");
+  await on({ home: h });
+  [body, wait] = [text(h, "switch.jwt"), 1500];
+  assert.equal((await check({ home: h, now: T + 31 })).go, false);
+  assert.equal((await check({ home: h, now: T + 42 })).go, true);
+});
+
+test("a new place costs nobody a file", async (t) => {
+  const h = home(t), dir = folder(t), file = path.join(dir, "file");
+  init({ home: h });
+  const jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJtZSJ9.c2ln";
+  for (const other of ["1.2.3\n", "www.example.com\n", jwt, "\n", "a.b.c"]) {
+    fs.writeFileSync(file, other);
+    assert.throws(() => init({ home: home(t), where: file }), /another file/);
+    await assert.rejects(on({ home: h, where: file }), /another file/);
+    assert.equal(fs.readFileSync(file, "utf8"), other);
+  }
+  const own = ["off.jwt", "key.json", "new", "seen/x"].map((n) => path.join(h, n));
+  if (process.platform !== "win32") {
+    fs.symlinkSync(own[0], path.join(dir, "link"));
+    own.push(path.join(dir, "link"));
+  }
+  for (const where of own) await assert.rejects(on({ home: h, where }), /own folder/);
+  await assert.rejects(on({ home: h, where: path.join(dir, "nowhere", "s.jwt") }), /no folder/);
+  assert.equal((await check({ home: h })).go, true); // and nothing has changed
+  await on({ home: h, where: path.join(dir, "s.jwt") });
+  init({ home: home(t), where: path.join(dir, "s.jwt") }); // an old switch may be replaced
+});
+
+test("an answer that isn't HTTP counts as no answer", async (t) => {
+  const h = home(t);
+  let good = true, body = "";
+  const head = "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n";
+  init({ home: h, where: await raw(t, (socket) => socket.end(good ? head + body : "no http here\r\n\r\n")) });
+  body = text(h, "switch.jwt");
+  assert.equal((await check({ home: h, now: T })).go, true);
+  good = false;
+  assert.equal((await check({ home: h, now: T + 31 })).go, true);
+  stops(await check({ home: h, now: T + 301 }), "unreadable");
+});
+
+test("a file without end is not read to the end, and stops at once", async (t) => {
+  const h = home(t), site = await web(t);
+  init({ home: h, where: site.url });
+  site.body = text(h, "switch.jwt");
+  assert.equal((await check({ home: h, now: T })).go, true);
+  site.body += " ".repeat(200_000);
+  stops(await check({ home: h, now: T + 31 }), "not-valid");
+});
+
+test("http is refused, and a redirect isn't followed", async (t) => {
+  assert.throws(() => init({ home: home(t), where: "http://example.org/switch.jwt" }), /https/);
+  const h = home(t), site = await web(t), elsewhere = await web(t);
+  init({ home: h, where: site.url });
+  elsewhere.body = text(h, "switch.jwt");
+  for (const status of [301, 302, 303, 307, 308]) {
+    Object.assign(site, { status, headers: { location: elsewhere.url } });
+    assert.match((await check({ home: h, fresh: true })).why, /sends us on/);
+  }
+  assert.equal(elsewhere.asked.length, 0);
+});
+
+test("whatever lies at the place, there is one answer, and Python gives the same", async (t) => {
+  const shared = path.join(import.meta.dirname, "../../tests/cases.json");
+  const { now, key, round, cases } = JSON.parse(fs.readFileSync(shared));
+  const wrong = [];
+  for (const { name, hex, answer } of cases) {
+    const h = home(t), place = path.join(path.dirname(h), "switch.jwt");
+    fs.writeFileSync(place, "");
+    follow({ home: h, where: place, key, round });
+    fs.writeFileSync(place, Buffer.from(cases[0].hex, "hex"));
+    assert.equal((await check({ home: h, now })).go, true);
+    fs.writeFileSync(place, Buffer.from(hex, "hex"));
+    const v = await check({ home: h, now });
+    const said = `${v.go ? "go" : "stop"}/${v.code}`;
+    if (said !== answer) wrong.push(`${name}: ${said}, not ${answer}`);
+  }
+  assert.deepEqual(wrong, []);
+});
+
+test("a folder, a pipe, a device or a giant file at the place stops at once", { timeout: 5000 }, async (t) => {
+  const kinds = {
+    folder: (f) => fs.mkdirSync(f),
+    giant: (f) => { fs.writeFileSync(f, ""); fs.truncateSync(f, 200_000_000); },
+  };
+  if (process.platform !== "win32") {
+    kinds.pipe = (f) => execFileSync("mkfifo", [f]);
+    kinds.device = (f) => fs.symlinkSync("/dev/zero", f);
+  }
+  for (const [kind, make] of Object.entries(kinds)) {
+    const h = home(t), place = path.join(folder(t), "s.jwt");
+    init({ home: h, where: place });
+    assert.equal((await check({ home: h, now: T })).go, true);
+    fs.rmSync(place);
+    make(place);
+    assert.deepEqual([kind, (await check({ home: h, now: T + 1 })).code], [kind, "not-valid"]);
+    assert.throws(() => init({ home: home(t), where: place }), /plain file|too long/);
+  }
+});
+
+test("a link at the place stays a link, and another file isn't overwritten", async (t) => {
+  if (process.platform === "win32") return;
+  const h = home(t), dir = folder(t), real = path.join(dir, "real.jwt"), link = path.join(dir, "link.jwt");
+  fs.writeFileSync(real, "");
+  fs.symlinkSync("real.jwt", link);
+  init({ home: h, where: link });
+  off({ home: h });
+  assert.ok(fs.lstatSync(link).isSymbolicLink());
+  assert.equal(fs.readFileSync(real, "utf8"), text(h, "off.jwt"));
+  const notes = path.join(dir, "notes.txt");
+  fs.writeFileSync(notes, "my notes");
+  assert.throws(() => init({ home: home(t), where: notes }), /another file/);
+  fs.symlinkSync("nowhere", path.join(dir, "dead"));
+  assert.throws(() => init({ home: home(t), where: path.join(dir, "dead") }), /leads nowhere/);
+});
+
+test("the folder with the key is closed to others, also when it was there before", (t) => {
+  if (process.platform === "win32") return;
+  const h = home(t);
+  fs.mkdirSync(h, { mode: 0o755 });
+  fs.chmodSync(h, 0o755);
+  init({ home: h });
+  assert.equal(fs.statSync(h).mode & 0o777, 0o700);
+});
+
+test("a switch that moves leaves an off behind", async (t) => {
+  const h = home(t), far = home(t), dir = folder(t), a = path.join(dir, "a.jwt"), b = path.join(dir, "b.jwt");
+  const { key } = init({ home: h, where: a });
+  follow({ home: far, where: a, key });
+  assert.equal((await check({ home: far })).go, true);
+  await on({ home: h, where: b });
+  assert.equal((await check({ home: h })).go, true);
+  stops(await check({ home: far }), "off");
+  fs.rmSync(dir, { recursive: true }); // the old place can't be written any more
+  const c = path.join(folder(t), "c.jwt");
+  await assert.rejects(on({ home: h, where: c }), /--forget-old/);
+  await on({ home: h, where: c, forgetOld: true });
+  assert.equal((await check({ home: h })).go, true);
+});
+
+test("a switch leaves a web address only when that says off", async (t) => {
+  const h = home(t), site = await web(t), b = path.join(folder(t), "b.jwt");
+  init({ home: h, where: site.url });
+  site.body = text(h, "switch.jwt");
+  await assert.rejects(on({ home: h, where: b }), /--forget-old/);
+  site.body = text(h, "off.jwt");
+  await on({ home: h, where: b });
+  assert.equal((await check({ home: h })).go, true);
+});
+
+test("an on with an end runs out", async (t) => {
+  const h = home(t);
+  init({ home: h });
+  await on({ home: h, seconds: 3600 });
+  const now = Date.now() / 1000;
+  assert.equal((await check({ home: h, now })).go, true);
+  assert.match((await check({ home: h, now: now + 3601 })).why, /ran out/);
+});
+
+test("another computer that follows doesn't take an on from before it was told", async (t) => {
+  const h = home(t), far = home(t), place = path.join(folder(t), "shared.jwt");
+  init({ home: h, where: place });
+  const old = fs.readFileSync(place);
+  const { source, key, round } = await on({ home: h });
+  const current = fs.readFileSync(place);
+  fs.writeFileSync(place, old);
+  follow({ home: far, where: source, key, round });
+  stops(await check({ home: far }), "older");
+  fs.writeFileSync(place, current);
+  assert.equal((await check({ home: far })).go, true);
+  assert.equal(fs.existsSync(path.join(far, "key.json")), false);
+});
+
+test("no switch, or a memory that was taken away, stops", async (t) => {
+  const h = home(t);
+  stops(await check({ home: h }), "no-switch");
+  init({ home: h });
+  assert.throws(() => init({ home: h }), /already/);
+  fs.rmSync(path.join(h, "seen"), { recursive: true });
+  stops(await check({ home: h }), "error");
+});
+
+test("the key stays: private file, never printed, never sent", async (t) => {
+  const h = home(t), site = await web(t), env = { OFF_SWITCH_HOME: h };
+  const cli = path.join(DIR, "off-switch.mjs");
+  let said = "";
+  for (const args of [["init", site.url], ["status"], ["off"], ["on", "--for", "8h"], ["check"]]) {
+    const r = await run([cli, ...args], { env });
+    said += r.stdout + r.stderr;
+    site.body = text(h, "switch.jwt");
+  }
+  const { d, x } = keyOf(h);
+  if (process.platform !== "win32") assert.equal(fs.statSync(path.join(h, "key.json")).mode & 0o777, 0o600);
+  assert.ok(said.includes(x) && !said.includes(d));
+  assert.ok(site.asked.length > 0);
+  for (const r of site.asked) {
+    assert.equal(r.method, "GET");
+    const sent = r.url + JSON.stringify(r.rawHeaders);
+    assert.ok(!sent.includes(d) && !sent.includes(x) && !("content-length" in r.headers));
+  }
+  for (const name of ["switch.jwt", "off.jwt", "config.json", "cache.json"]) assert.ok(!text(h, name).includes(d));
+});
+
+test("the command answers go with exit code 0 and stop with 1", async (t) => {
+  const h = home(t), env = { OFF_SWITCH_HOME: h }, cli = path.join(DIR, "off-switch.mjs");
+  await run([cli, "init"], { env });
+  const go = await run([cli, "check"], { env });
+  assert.deepEqual([go.code, go.stdout.slice(0, 3)], [0, "go:"]);
+  await run([cli, "off"], { env });
+  const no = await run([cli, "check"], { env });
+  assert.deepEqual([no.code, no.stdout.slice(0, 5)], [1, "stop:"]);
+  assert.equal((await run([cli, "on", "--for", "tomorrow"], { env })).code, 1);
+  assert.equal((await run([cli, "check"], { env })).code, 1);
+});
+
+// opencode, a stand-in made from https://opencode.ai/docs/build/plugins/server.md and its page on version 1: the hook
+// is awaited before the tool runs, and an error thrown in it refuses the call.
+for (const version of [2, 1]) {
+  test(`opencode ${version}: the tool doesn't run when off`, async (t) => {
+    const h = home(t);
+    init({ home: h });
+    process.env.OFF_SWITCH_HOME = h;
+    t.after(() => { delete process.env.OFF_SWITCH_HOME; });
+    const plugin = (await import(pathToFileURL(path.join(DIR, "opencode.js")).href)).default;
+    assert.equal(typeof plugin.id, "string");
+    let before;
+    if (version === 2) {
+      await plugin.setup({ tool: { hook: async (name, f) => { if (name === "execute.before") before = f; } } });
+    } else {
+      const f = (await plugin.server({}))["tool.execute.before"];
+      before = (e) => f({ tool: e.tool, sessionID: e.sessionID, callID: e.id }, { args: e.input });
+    }
+    const ran = [];
+    const call = async () => {
+      const event = { tool: "bash", codemode: false, sessionID: "s", agent: "build", messageID: "m", id: "c",
+        input: { command: "ls" } };
+      await before(event);
+      ran.push(event.input);
+    };
+    await call();
+    assert.deepEqual(ran, [{ command: "ls" }]);
+    off({ home: h });
+    await assert.rejects(call, /switched off by its owner/);
+    assert.equal(ran.length, 1);
+  });
+}

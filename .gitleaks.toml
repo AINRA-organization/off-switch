@@ -1,0 +1,7 @@
+# SPDX-License-Identifier: Apache-2.0 OR MIT
+# The shared cases hold signed files and one PUBLIC key. tests/make_cases.py makes the key and throws it away.
+[extend]
+useDefault = true
+
+[allowlist]
+paths = ['''tests/cases\.json''']

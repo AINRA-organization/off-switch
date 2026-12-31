@@ -1,0 +1,33 @@
+{
+  "name": "@ainra/off-switch",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "The owner's off switch for their own agent: a signed file, on your computer or at your own web address.",
+  "license": "Apache-2.0 OR MIT",
+  "bin": {
+    "off-switch": "./off-switch.mjs"
+  },
+  "exports": {
+    ".": "./off-switch.mjs",
+    "./server": "./opencode.js"
+  },
+  "files": [
+    "off-switch.mjs",
+    "opencode.js",
+    "README.md"
+  ],
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "test": "node --test test/off-switch.test.mjs",
+    "faults": "node test/faults.mjs"
+  },
+  "homepage": "https://github.com/AINRA-organization/off-switch",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/AINRA-organization/off-switch.git",
+    "directory": "node"
+  }
+}

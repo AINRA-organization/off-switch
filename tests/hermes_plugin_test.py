@@ -1,0 +1,88 @@
+# SPDX-License-Identifier: Apache-2.0 OR MIT
+"""The plugin's two gates and its commands, in the test host of Hermes' own SDK.
+
+Run it with the Python of a Hermes installation: python3 -m unittest tests/hermes_plugin_test.py"""
+
+import importlib.util
+import os
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+
+PLUGIN = Path(os.environ.get("OFF_SWITCH_HERMES", Path(__file__).resolve().parent.parent))
+try:
+    from hermes_sdk import tool, turn
+    from hermes_sdk.testing import FakeServices, TestHost
+except ImportError:
+    raise unittest.SkipTest("needs a Hermes installation") from None
+
+spec = importlib.util.spec_from_file_location("off_switch_plugin", PLUGIN / "__init__.py",
+                                              submodule_search_locations=[str(PLUGIN)])
+plugin = sys.modules["off_switch_plugin"] = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(plugin)
+
+
+class Gates(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        os.environ["OFF_SWITCH_HOME"] = str(Path(folder.name) / "home")
+        self.host = self.enterContext(TestHost(plugin.plugin, services=FakeServices(session_id="s")))
+
+    def ask(self):
+        call = {"tool_name": "terminal", "args": {"command": "ls"}, "session_id": "s"}
+        begin = {"session_id": "s", "user_message": "hi", "conversation_history": [], "is_first_turn": True}
+        (action,), (start,) = self.host.fire_hook(tool.before_call, call), self.host.fire_hook(turn.before_start, begin)
+        return action, start
+
+    def test_both_gates(self):
+        action, start = self.ask()  # there is no switch yet
+        self.assertIsNotNone(action, "the action goes through")
+        self.assertIsNotNone(start, "the turn goes through")
+        self.assertEqual((action["action"], start["action"]), ("block", "block"))
+        self.assertIn("hermes off-switch init", action["message"])
+        self.assertEqual(self.host.run_command("off-switch init").status, 0)
+        self.assertEqual(self.ask(), (None, None))
+        self.assertEqual(self.host.run_command("off-switch off").status, 0)
+        for gate, answer in zip(("action", "turn"), self.ask()):
+            with self.subTest(gate):
+                self.assertEqual(answer["action"], "block")
+                self.assertIn("switched off by its owner", answer["message"])
+        self.assertEqual(self.host.run_command("off-switch status").status, 1)
+        self.assertEqual(self.host.run_command("off-switch on", ["--for", "8h"]).status, 0)
+        self.assertEqual(self.ask(), (None, None))
+        self.assertEqual(self.host.run_command("off-switch status").status, 0)
+        self.assertEqual(self.host.run_command("off-switch init").status, 1)
+
+
+    def test_status_and_off_name_an_agent_that_lost_the_plugin(self):
+        # Two agents as they lie on a disk: the root and profiles/w9.
+        root = Path(os.environ["OFF_SWITCH_HOME"]).parent / "hermes"
+        w9 = root / "profiles" / "w9"
+        services = SimpleNamespace(profile_home=str(root), profiles=SimpleNamespace(names=("default", "w9"),
+                                                                                   active="default"))
+        ctx = SimpleNamespace(plugin_id="off-switch", services=services)
+        for agent in (root, w9):
+            (agent / "plugins" / "off-switch").mkdir(parents=True)
+            (agent / "plugins" / "off-switch" / "plugin.yaml").touch()
+            (agent / "config.yaml").write_text("plugins:\n  enabled: [off-switch]\n")
+        self.host.run_command("off-switch init")
+        for agent in (root, w9):
+            plugin._ask(SimpleNamespace(profile_home=str(agent)))
+        self.assertNotIn("WON'T", plugin.show(ctx, {}).text)
+        (w9 / "config.yaml").write_text("plugins:\n  enabled: [off-switch]\n  disabled: [off-switch]\n")
+        for said in (plugin.show(ctx, {}).text, plugin.off(ctx, {}).text):
+            self.assertRegex(said, r"w9: WON'T STOP.*last asked")
+            self.assertRegex(said, r"default: has the plugin")
+        self.assertNotIn("every agent", plugin.off(ctx, {}).text)
+        self.assertRegex(plugin.show(ctx, {}).text, "default: has the plugin, .*not since the off")
+        (w9 / "config.yaml").write_text("plugins: [broken")
+        self.assertRegex(plugin.show(ctx, {}).text, "w9: UNKNOWN")
+        (w9 / "config.yaml").unlink()
+        self.assertRegex(plugin.show(ctx, {}).text, "w9: WON'T STOP")
+
+
+if __name__ == "__main__":
+    unittest.main()

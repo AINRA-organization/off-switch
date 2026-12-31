@@ -1,0 +1,10 @@
+name: off-switch
+version: 0.1.0
+description: The owner's off switch for their own Hermes. Refuses the next action of each agent that has it.
+author: AINRA
+homepage: https://github.com/AINRA-organization/off-switch
+license: Apache-2.0 OR MIT
+requires_hermes: ">=1.1.0"
+provides_hooks:
+  - pre_llm_call
+  - pre_tool_call
