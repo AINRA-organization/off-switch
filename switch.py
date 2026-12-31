@@ -171,18 +171,22 @@ def _put(file: Path, text: str, mode: int = 0o600, sure: bool = True) -> None:
 
 
 def _behind(file: Path, mode: int) -> Path:
-    """Writing keeps a link. But somebody may have put a link to another file in the place of the shared switch. Then
-    the link itself is replaced, and the other file stays as it is."""
+    """Writing keeps a link. But when something else than a switch lies behind the link of a switch, nothing is written.
+    It may be what the owner's phone wrote there, or a file that somebody else wants to have written over."""
     if not file.is_symlink():
         return file
-    real = os.path.realpath(file, strict=True)
+    try:
+        real = os.path.realpath(file, strict=True)
+    except FileNotFoundError:
+        raise ValueError(f"{file} is a link that leads nowhere") from None
     if mode == SHARED:
         try:
             text = _read_disk(real)
-        except Wrong:
-            return file
+        except Wrong as e:
+            raise ValueError(f"{file} is a link, and nothing was written: {e}") from None
         if text and not _is_switch(text):
-            return file
+            raise ValueError(f"{file} is a link to {real}, and that is not a switch, so nothing was written. Look at "
+                             "that file. If it is yours to use, empty it. If not, delete the link. Then try again")
     return Path(real)
 
 
@@ -456,8 +460,9 @@ def _last_seen(home: Path) -> Seen:
     try:
         found = [re.fullmatch(r"(\d+)-(on|off)", n) for n in os.listdir(home / "seen")]
     except FileNotFoundError:
-        raise Broken(f"the folder {home / 'seen'} is missing. With the key on this computer, type `on`. Without it, "
-                     "run the `follow` line again, which `status` prints on the computer with the key") from None
+        raise Broken(f"the folder {home / 'seen'} is missing. With the key on this computer, type `off` and then `on`. "
+                     "Without it, run the `follow` line again, which `status` prints on the computer with the key"
+                     ) from None
     return max((Seen(int(m[1]), m[2] == "off") for m in found if m and int(m[1]) < NO_ROUND), default=Seen(0, False))
 
 
@@ -704,6 +709,9 @@ def init(home: Path, where: str | None = None) -> dict:
                          f"To begin again: {AGAIN.format(home)}")
     if moved := _moved(home):
         raise ValueError(moved)
+    if is_held(home):
+        raise ValueError("somebody typed `off` here, and the rest of that switch is gone. To begin again: "
+                         f"{AGAIN.format(home)}")
     source = _new_place(home, where) if where else str(home / "switch.jwt")
     if where:
         _leave_others(source)
@@ -712,22 +720,20 @@ def init(home: Path, where: str | None = None) -> dict:
     key = {"crv": "Ed25519", "d": _b64(private.private_bytes_raw()),
            "x": _b64(private.public_key().public_bytes_raw()), "kty": "OKP"}
     _put(home / "key.json", json.dumps(key))
-    cfg = _new_round(home, key, source, 1)
-    lift(home)  # only there if somebody took the folder apart
-    return cfg
+    return _new_round(home, key, source, 1)
 
 
 def on(home: Path, where: str | None = None, seconds: int | None = None, forget_old: bool = False) -> dict:
     key, cfg = _owner_files(home)
-    if not (home / "seen").exists():  # what was seen is lost, so it stays off until the new round is there
-        _hold(home)
-        _make_folder(home)
+    seen = _last_seen(home)
     source = _new_place(home, where) if where else cfg["source"]
+    if not is_web(source):
+        _behind(Path(source), SHARED)  # it may refuse, and then nothing has changed yet
     if where or not is_web(source):
         _leave_others(source, key["x"])
     if source != cfg["source"] and not forget_old:
         _leave(home, cfg)
-    rnd = max(cfg["round"], _last_seen(home).round) + 1
+    rnd = max(cfg["round"], seen.round) + 1
     exp = int(time.time()) + seconds if seconds else None
     cfg = _new_round(home, key, source, rnd, exp)
     lift(home)
@@ -776,11 +782,7 @@ def follow(home: Path, where: str, key: str, rnd: int = 1) -> dict:
     if rnd < 1:
         raise ValueError("the round is a number from 1 up")
     cfg = {"source": _place(where), "key": key, "round": rnd}
-    try:
-        same = config(home)["key"] == key
-    except ValueError:  # none, or a damaged one: then what was seen stays
-        same = True
-    if not same:
+    if (home / "config.json").exists() and config(home)["key"] != key:
         shutil.rmtree(home / "seen", ignore_errors=True)  # another owner's rounds, and their "off"
         (home / "off.jwt").unlink(missing_ok=True)
     _make_folder(home)
@@ -849,19 +851,17 @@ def is_old(version: str) -> bool | None:
 
 
 def describe(name: str, has_plugin: bool | None, asked_at: float | None, refused: bool, off: bool,
-             version: str = "0.2", two: bool = False) -> tuple[str, bool]:
-    """What is known of one agent, in one line, and whether it stops. ``two``: OFF_SWITCH_HOME points to another switch,
-    which an agent with plugin 0.1 may obey."""
+             version: str = "0.2") -> tuple[str, bool]:
+    """What is known of one agent, in one line, and whether it stops for sure.
+
+    Plugin 0.1 doesn't. It goes by the OFF_SWITCH_HOME that Hermes was started with, which can't be seen from here."""
     line, old = _describe(name, has_plugin, asked_at, refused, off), is_old(version)
     if not has_plugin or old is False:
         return line, bool(has_plugin)
     update = f"Update it: hermes -p {name} plugins update off-switch"
     if old is None:
         return f"  {name}: WON'T STOP FOR SURE, the version of its plugin can't be read. {update}", False
-    if two:
-        return f"  {name}: WON'T STOP FOR SURE, it has plugin {version} and may obey the other switch. {update}", False
-    return (f"  {name}: has the plugin {version}, which is old. It stops too, unless OFF_SWITCH_HOME was set when "
-            f"Hermes started. {update}"), True
+    return f"  {name}: WON'T STOP FOR SURE, it has plugin {version}, which is too old. {update}", False
 
 
 def _describe(name: str, has_plugin: bool | None, asked_at: float | None, refused: bool, off: bool) -> str:

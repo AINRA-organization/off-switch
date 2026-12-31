@@ -519,10 +519,56 @@ test("a planted link costs nobody a file", async (t) => {
   assert.deepEqual([...flags], ["wx"]); // only if nothing lies there, not even a link
   fs.rmSync(place);
   fs.symlinkSync(secret, place); // and in the place of the switch itself
-  assert.equal(off({ home: h }).onlyHere, undefined);
+  assert.match(off({ home: h }).onlyHere, /nothing was written/);
+  await assert.rejects(on({ home: h }), /nothing was written/);
   untouched();
-  assert.equal(fs.lstatSync(place).isSymbolicLink(), false);
-  assert.equal(fs.readFileSync(place, "utf8"), text(h, "off.jwt"));
+  assert.equal(fs.lstatSync(place).isSymbolicLink(), true);
+  stops(await check({ home: h }), "off");
+});
+
+test("what a phone wrote behind a link stays", async (t) => {
+  if (process.platform === "win32") return;
+  const h = home(t), real = path.join(folder(t), "s.jwt"), link = path.join(folder(t), "link.jwt");
+  fs.writeFileSync(real, "");
+  fs.symlinkSync(real, link); // the owner's place is a link into the folder that the phone writes to
+  await init({ home: h, where: link });
+  const config = text(h, "config.json"), { key, round } = JSON.parse(config);
+  const same = (before) => {
+    assert.ok(fs.lstatSync(link).isSymbolicLink());
+    assert.deepEqual(fs.readFileSync(real), before);
+  };
+  for (const phone of ["off, please!", Buffer.from("ffd8ffe000", "hex"), "x".repeat(70_000)]) {
+    fs.writeFileSync(real, phone);
+    const before = fs.readFileSync(real);
+    for (const act of [() => on({ home: h }), () => on({ home: h, where: link }), () => on({ home: h, seconds: 60 }),
+      () => on({ home: h, where: path.join(folder(t), "new.jwt") }), () => init({ home: home(t), where: link })]) {
+      await assert.rejects(act, /nothing was written|would be lost|too long/);
+      assert.equal((await check({ home: h })).go, false);
+    }
+    same(before);
+    assert.equal(text(h, "config.json"), config); // and nothing has changed here
+  }
+  const before = fs.readFileSync(real);
+  assert.match(off({ home: h }).onlyHere, /nothing was written/);
+  follow({ home: home(t), where: link, key, round });
+  same(before);
+  fs.writeFileSync(real, ""); // what the sentence says
+  await on({ home: h });
+  assert.equal((await check({ home: h })).go, true);
+  fs.copyFileSync(path.join(h, "off.jwt"), real); // the phone's next off arrives
+  stops(await check({ home: h }), "off");
+  fs.rmSync(real);
+  await assert.rejects(on({ home: h }), /leads nowhere/);
+  assert.match(off({ home: h }).onlyHere, /leads nowhere/);
+});
+
+test("init doesn't lift an off", async (t) => {
+  const h = home(t);
+  await init({ home: h });
+  off({ home: h });
+  for (const name of ["key.json", "config.json"]) fs.rmSync(path.join(h, name));
+  await assert.rejects(init({ home: h }), /somebody typed `off` here.*delete the folder/);
+  stops(await check({ home: h }), "off");
 });
 
 test("damaged and missing files, and two switches: the command says what to do", async (t) => {
@@ -536,6 +582,9 @@ test("damaged and missing files, and two switches: the command says what to do",
       if (name === "config.json") assert.throws(() => off({ home: h }), /agents here are stopped.*is damaged/);
       else assert.equal(off({ home: h }).onlyHere, undefined);
       assert.equal((await check({ home: h })).go, false);
+      if (name === "key.json") continue;
+      fs.rmSync(path.join(h, "key.json"));
+      assert.throws(() => follow({ home: h, where: "/s.jwt", key: "A".repeat(43) }), /config.json is damaged/);
     }
   }
   const h = home(t), far = home(t), other = home(t), where = path.join(folder(t), "s.jwt");
@@ -543,8 +592,10 @@ test("damaged and missing files, and two switches: the command says what to do",
   follow({ home: far, where, key: cfg.key, round: cfg.round });
   for (const one of [h, far]) {
     fs.rmSync(path.join(one, "seen"), { recursive: true });
-    assert.match((await check({ home: one })).why, /seen is missing.*type `on`.*`follow` line again/);
+    assert.match((await check({ home: one })).why, /seen is missing.*type `off` and then `on`.*`follow` line again/);
   }
+  await assert.rejects(on({ home: h }), /seen is missing/);
+  off({ home: h });
   cfg = await on({ home: h });
   follow({ home: far, where, key: cfg.key, round: cfg.round });
   for (const one of [h, far]) assert.equal((await check({ home: one })).go, true);

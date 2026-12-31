@@ -77,8 +77,8 @@ def _tell_agents(ctx: CliContext, home: Path) -> tuple[list[str], bool]:
     has = {name: _has_plugin(folder, ctx.plugin_id) for name, folder in agents.items()}
     lines = ["The agents of this Hermes:"]
     two = switch.elsewhere(home)
-    known = [switch.describe(n, has[n], *switch.last_asked(home, folder), off, _version(folder, ctx.plugin_id),
-                             bool(two)) for n, folder in agents.items()]
+    known = [switch.describe(n, has[n], *switch.last_asked(home, folder), off, _version(folder, ctx.plugin_id))
+             for n, folder in agents.items()]
     lines += [line for line, _ in known]
     if False in has.values():
         lines.append("To give an agent the switch: "
@@ -163,7 +163,7 @@ def off(ctx: CliContext, args) -> CliResult:
         lines = ["Off. An agent that asks this switch is refused at its next action."]
         if only_here:
             lines = [f"Off for your user on this computer only: {only_here}.",
-                     'Other computers that obey this switch go on. To stop them too, put the "off" file from your '
+                     'Other computers that obey this switch may go on. To stop them too, put the "off" file from your '
                      f"phone at {cfg['source']}, or write any other text into the file there."]
         agents, all_stop = _tell_agents(ctx, home)
         lines += [STAYS, *agents,

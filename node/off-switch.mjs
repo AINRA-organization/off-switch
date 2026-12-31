@@ -37,16 +37,20 @@ const b64 = (v) => Buffer.from(v).toString("base64url");
 const isWeb = (source) => /^https?:/i.test(source);
 const when = (t) => new Date(t * 1000).toLocaleString("sv-SE").slice(0, 16);
 
-/** Writing keeps a link. But somebody may have put a link to another file in the place of the shared switch. Then the
- *  link itself is replaced, and the other file stays as it is. */
+/** Writing keeps a link. But when something else than a switch lies behind the link of a switch, nothing is written. It
+ *  may be what the owner's phone wrote there, or a file that somebody else wants to have written over. */
 function behind(file, mode) {
   if (!fs.lstatSync(file, { throwIfNoEntry: false })?.isSymbolicLink()) return file;
+  if (!fs.existsSync(file)) throw new Error(`${file} is a link that leads nowhere`);
   const there = fs.realpathSync(file);
-  if (mode === SHARED) {
-    try {
-      const text = readDisk(there);
-      if (text !== "" && !isSwitch(text)) return file;
-    } catch (e) { if (e instanceof Wrong) return file; throw e; }
+  if (mode !== SHARED) return there;
+  let text;
+  try { text = readDisk(there); } catch (e) {
+    throw new Error(`${file} is a link, and nothing was written: ${e.message}`);
+  }
+  if (text !== "" && !isSwitch(text)) {
+    throw new Error(`${file} is a link to ${there}, and that is not a switch, so nothing was written. Look at that ` +
+      "file. If it is yours to use, empty it. If not, delete the link. Then try again");
   }
   return there;
 }
@@ -193,8 +197,9 @@ function lastSeen(home) {
   let last = { round: 0, off: false }, names;
   try { names = fs.readdirSync(path.join(home, "seen")); } catch (e) {
     if (e.code !== "ENOENT") throw e;
-    throw new Error(`the folder ${path.join(home, "seen")} is missing. With the key on this computer, type \`on\`. ` +
-      "Without it, run the `follow` line again, which `status` prints on the computer with the key");
+    throw new Error(`the folder ${path.join(home, "seen")} is missing. With the key on this computer, type ` +
+      "`off` and then `on`. Without it, run the `follow` line again, which `status` prints on the computer with " +
+      "the key");
   }
   for (const name of names) {
     const m = /^(\d+)-(on|off)$/.exec(name);
@@ -430,6 +435,7 @@ function makeFolder(home) {
 /** Before the switch moves: whoever still reads the old place must find an "off" there, or go on for ever. */
 async function leave(home, cfg) {
   const p = paths(home);
+  if (!isWeb(cfg.source) && fs.existsSync(cfg.source)) behind(cfg.source, SHARED); // says itself why it refuses
   try {
     if (!isWeb(cfg.source)) return put(cfg.source, fs.readFileSync(p.off, "utf8"), SHARED);
     if ((await check({ home, fresh: true, far: true })).code === "off") return undefined;
@@ -444,26 +450,25 @@ export async function init({ home = defaultHome(), where } = {}) {
     throw new Error(`there is already a switch in ${home}, see \`off-switch status\`. To begin again: ${AGAIN(home)}`);
   }
   if (moved(home)) throw new Error(moved(home));
+  if (held(home)) {
+    throw new Error(`somebody typed \`off\` here, and the rest of that switch is gone. To begin again: ${AGAIN(home)}`);
+  }
   const source = where ? newPlace(home, where) : p.switch;
   if (where) await leaveOthers(source);
   makeFolder(home);
   const key = generateKeyPairSync("ed25519").privateKey.export({ format: "jwk" });
   put(p.key, JSON.stringify(key));
-  const cfg = newRound(home, key, source, 1);
-  lift({ home }); // only there if somebody took the folder apart
-  return cfg;
+  return newRound(home, key, source, 1);
 }
 
 export async function on({ home = defaultHome(), where, seconds, forgetOld = false } = {}) {
   const { key, cfg } = ownerFiles(home);
-  if (!fs.existsSync(paths(home).seen)) { // what was seen is lost, so it stays off until the new round is there
-    hold(home);
-    makeFolder(home);
-  }
+  const seen = lastSeen(home);
   const source = where ? newPlace(home, where) : cfg.source;
+  if (!isWeb(source)) behind(source, SHARED); // it may refuse, and then nothing has changed yet
   if (where || !isWeb(source)) await leaveOthers(source, key.x);
   if (source !== cfg.source && !forgetOld) await leave(home, cfg);
-  const round = Math.max(cfg.round, lastSeen(home).round) + 1;
+  const round = Math.max(cfg.round, seen.round) + 1;
   const next = newRound(home, key, source, round, seconds && Math.floor(clock()) + seconds);
   lift({ home });
   return next;
@@ -505,8 +510,7 @@ export function follow({ home = defaultHome(), where, key, round = 1 }) {
   if (Buffer.from(key ?? "", "base64url").length !== 32) throw new Error("that is not a public key of a switch");
   if (!Number.isSafeInteger(round) || round < 1) throw new Error("the round is a number from 1 up");
   const cfg = { source: place(where), key, round };
-  let old;
-  try { old = configOf(home); } catch { /* none, or a damaged one: then what was seen stays */ }
+  const old = fs.existsSync(p.config) ? configOf(home) : undefined;
   if (old && old.key !== key) { // another owner's rounds, and their "off"
     for (const file of [p.seen, p.off]) fs.rmSync(file, { recursive: true, force: true });
   }
@@ -614,7 +618,7 @@ async function main([command, ...args]) {
       console.log(`Off${cfg.onlyHere ? ` for your user on this computer only: ${cfg.onlyHere}` : ""}.`);
       if (cfg.onlyHere) {
         process.exitCode = 1;
-        console.log('Other computers that obey this switch go on. To stop them too, put the "off" file from your ' +
+        console.log('Other computers that obey this switch may go on. To stop them too, put the "off" file from your ' +
           `phone at ${cfg.source}, or write any other text into the file there.`);
       }
       console.log("An agent on this computer is refused at its next action, if its tool asks this switch.");

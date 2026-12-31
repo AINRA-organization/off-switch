@@ -677,10 +677,10 @@ class Rules(unittest.TestCase):
                 self.assertEqual(sw.on(owner)["round"], 2)
 
     def test_status_names_an_old_plugin(self):
-        for version, two, said, stops in (("0.1.0", False, "which is old", True), ("0.1.0", True, "WON'T STOP", False),
-                                          ("unknown", False, "WON'T STOP", False), ("0.2.0", True, "last asked", True),
-                                          ("0.10.0", True, "last asked", True), ("1.0", True, "last asked", True)):
-            line, stop = sw.describe("w", True, T, False, False, version, two)
+        for version, said, stops in (("0.1.0", "WON'T STOP FOR SURE", False), ("unknown", "WON'T STOP", False),
+                                     ("0.2.0", "last asked", True), ("0.10.0", "last asked", True),
+                                     ("1.0", "last asked", True)):
+            line, stop = sw.describe("w", True, T, False, False, version)
             self.assertIn(said, line)
             self.assertEqual((stop, "plugins update off-switch" in line), (stops, "asked" not in line))
 
@@ -705,10 +705,47 @@ class Rules(unittest.TestCase):
         untouched()
         place.unlink()
         place.symlink_to(secret)  # and in the place of the switch itself
-        self.assertIsNone(sw.off(self.h)[1])
+        self.assertIn("nothing was written", str(sw.off(self.h)[1]))
+        with self.assertRaisesRegex(ValueError, "nothing was written"):
+            sw.on(self.h)
         untouched()
-        self.assertEqual((place.is_symlink(), place.read_text()), (False, self.text("off.jwt")))
+        self.assertTrue(place.is_symlink())
+        self.stops("off")
         self.assertEqual([f.name for f in shared.glob("*.tmp") if not f.is_symlink()], [])
+
+    def test_what_a_phone_wrote_behind_a_link_stays(self):
+        # The owner's place is a link into the folder that the phone writes to.
+        cloud, link = self.dir / "cloud", self.dir / "link.jwt"
+        cloud.mkdir()
+        real = cloud / "s.jwt"
+        real.touch()
+        link.symlink_to(real)
+        sw.init(self.h, str(link))
+        cfg = json.loads(self.text("config.json"))
+        for phone in ("off, please!", b"\xff\xd8\xff\xe0 a photo", "x" * 70_000):
+            real.write_bytes(phone if isinstance(phone, bytes) else phone.encode())
+            before = real.read_bytes()
+            for act in (lambda: sw.on(self.h), lambda: sw.on(self.h, str(link)), lambda: sw.on(self.h, seconds=60),
+                        lambda: sw.on(self.h, str(self.dir / "new.jwt")), lambda: sw.init(self.dir / "x", str(link))):
+                with self.assertRaisesRegex(ValueError, "nothing was written|would be lost|too long"):
+                    act()
+                self.assertFalse(sw.check(self.h).go)
+            self.assertEqual((link.is_symlink(), real.read_bytes()), (True, before))
+            self.assertEqual(json.loads(self.text("config.json")), cfg)  # and nothing has changed here
+        self.assertIn("nothing was written", str(sw.off(self.h)[1]))
+        self.assertEqual((link.is_symlink(), real.read_bytes()), (True, before))
+        sw.follow(self.dir / "far", str(link), cfg["key"], cfg["round"])
+        self.assertEqual((link.is_symlink(), real.read_bytes()), (True, before))
+        real.write_text("")  # what the sentence says
+        sw.on(self.h)
+        self.goes()
+        real.write_text(self.text("off.jwt"))  # the phone's next off arrives
+        self.stops("off")
+        self.assertTrue(link.is_symlink())
+        real.unlink()
+        with self.assertRaisesRegex(ValueError, "leads nowhere"):
+            sw.on(self.h)
+        self.assertIn("leads nowhere", str(sw.off(self.h)[1]))
 
     def test_two_switches_are_named(self):
         other = self.dir / "elsewhere"
@@ -731,24 +768,37 @@ class Rules(unittest.TestCase):
                     sw.on(self.h)
                 if name == "config.json":
                     self.assertRegex(self.stops("error"), what)
+                    (self.h / "key.json").rename(self.dir / "key")
+                    with self.assertRaisesRegex(ValueError, f"{name} {what}"):
+                        sw.follow(self.h, str(self.dir / "s.jwt"), "A" * 43)
+                    (self.dir / "key").rename(self.h / "key.json")
                     with self.assertRaisesRegex(ValueError, f"agents here are stopped.*{what}"):
                         sw.off(self.h)
                 else:
                     self.assertIsNone(sw.off(self.h)[1])
                 self.assertFalse(sw.check(self.h).go)
 
-    def test_on_and_follow_work_when_the_memory_is_gone(self):
+    def test_init_does_not_lift_an_off(self):
+        sw.init(self.h)
+        sw.off(self.h)
+        for name in ("key.json", "config.json"):
+            (self.h / name).unlink()
+        with self.assertRaisesRegex(ValueError, "somebody typed `off` here.*delete the folder"):
+            sw.init(self.h)
+        self.stops("off")
+
+    def test_a_lost_memory_says_what_to_do(self):
         place = self.dir / "shared.jwt"
         cfg = sw.init(self.h, str(place))
         far = self.dir / "far"
         sw.follow(far, cfg["source"], cfg["key"], cfg["round"])
         for home in (self.h, far):
             shutil.rmtree(home / "seen")
-            self.assertRegex(sw.check(home).why, "seen is missing.*type `on`.*`follow` line again")
-        stranger = sw.init(self.dir / "stranger", str(self.dir / "t.jwt"))
-        with self.assertRaisesRegex(ValueError, "already a switch"):
-            sw.on(self.h, stranger["source"])
-        self.stops("off")  # an `on` that failed doesn't let anything go
+            self.assertRegex(sw.check(home).why, "seen is missing.*type `off` and then `on`.*`follow` line again")
+        with self.assertRaisesRegex(ValueError, "seen is missing"):
+            sw.on(self.h)
+        self.stops("error")
+        sw.off(self.h)
         cfg = sw.on(self.h)
         self.goes()
         sw.follow(far, cfg["source"], cfg["key"], cfg["round"])

@@ -126,12 +126,12 @@ class Gates(unittest.TestCase):
         self.assertNotIn("WON'T", plugin.show(ctx, {}).text)
         self.assertEqual(plugin.off(ctx, {}).status, 0)
         manifest = w9 / "plugins" / "off-switch" / "plugin.yaml"
-        for text, line, stops in (("version: 0.1.0", "w9: has the plugin 0.1.0, which is old.*-p w9 plugins update", 0),
+        for text, line, stops in (("version: 0.1.0", "w9: WON'T STOP FOR SURE.*0.1.0.*-p w9 plugins update", 1),
                                   ("version: [", "w9: WON'T STOP FOR SURE.*can't be read.*-p w9 plugins update", 1)):
             manifest.write_text(text)
             said = plugin.off(ctx, {})
             self.assertRegex(said.text, line)
-            self.assertEqual((said.status, "NOT EVERY AGENT STOPS" in said.text), (stops, bool(stops)))
+            self.assertEqual((said.status, "NOT EVERY AGENT STOPS" in said.text), (stops, True))
         manifest.write_text("version: 0.1.0")
         switch.init(self.home / "elsewhere")
         with mock.patch.dict(os.environ, OFF_SWITCH_HOME=str(self.home / "elsewhere")):
