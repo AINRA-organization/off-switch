@@ -49,7 +49,8 @@ after a restart. If the plugin doesn't load, opencode carries on without it and 
 ## Stop it from your phone
 
 You need a place that your phone can write to and the agent's computer can read: a web address of your own, or a file
-in a folder that your devices share.
+in a folder that your devices share. Share the folder, never the single file: we put a new file in the place of the old
+one, and a hard link, or a Docker mount of that one file, keeps the old "on" for ever.
 
 ```sh
 node off-switch.mjs on --at https://example.org/my-switch.jwt
@@ -68,8 +69,11 @@ that nobody changes any more. We can't write to an old web address, so there the
 first, or `--forget-old` if nobody else reads it.
 
 **On other computers**, run `follow`, not `init`. `status`, on the computer with the key, prints the whole line. The key
-isn't copied, so those computers can obey the switch and can't turn it on. An `off` typed on one of them stops only the
-agents there, until your next `on`. If you type `init` there by mistake, with the same file or address, it is refused.
+isn't copied, so those computers can obey the switch and can't turn it on. If you type `init` there by mistake, with the
+same file or address, it is refused.
+
+**An `off` stays until `on` is typed on the same computer.** An "on" from anywhere else doesn't lift it. On a computer
+without the key, `off` stops only the agents there, and says so. `on` lifts it there again, and then the switch counts.
 
 **If you lose the key**, `off` still works on the computer that had it, and `on` doesn't. Delete `~/.off-switch` and the
 file at the shared place, then start again with `init`.
@@ -82,6 +86,7 @@ that can be five minutes more. A check takes less than a millisecond inside open
 ## When it stops the agent
 
 - The file says "off".
+- Somebody typed `off` on this computer, and nobody has typed `on` there since.
 - What lies there isn't signed with your key, or it is for another switch. A photo or a folder is such a case. This
   stops at once.
 - The file is an "on" from before the last file this computer saw.

@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import base64
 import contextlib
+import errno
 import hashlib
 import http.client
 import itertools
@@ -67,7 +68,26 @@ class Seen:
 
 
 def default_home() -> Path:
-    return Path(os.environ.get("OFF_SWITCH_HOME") or Path.home() / ".off-switch")
+    """The same folder for every agent and every command of a user, and nothing can name another one.
+
+    Hermes works in a process in the background, which doesn't see a variable that you set in your terminal. When the
+    commands went by OFF_SWITCH_HOME, `off` could write to one folder while the agents read another."""
+    return Path.home() / ".off-switch"
+
+
+def _moved(home: Path) -> str | None:
+    """What to tell somebody whose switch is where OFF_SWITCH_HOME said, which version 0.1 went by."""
+    old = Path(os.environ.get("OFF_SWITCH_HOME") or home)
+    if old == home or not (old / "config.json").exists():
+        return None
+    say = f"your switch is in {old}, where OFF_SWITCH_HOME points. That is not read any more. Move the folder to {home}"
+    if json.loads((old / "config.json").read_text(encoding="utf-8"))["source"] == str(old / "switch.jwt"):
+        say += f", then type: hermes off-switch on --at {home / 'switch.jwt'} --forget-old"
+    return say
+
+
+def _no_switch(home: Path) -> str:
+    return _moved(home) or f"there is no switch in {home} yet, its owner makes one with: hermes off-switch init"
 
 
 def is_web(source: str) -> bool:
@@ -89,12 +109,47 @@ def _unb64(text: str) -> bytes:
     return data
 
 
-def _put(file: Path, text: str, mode: int = 0o600) -> None:
+def _put(file: Path, text: str, mode: int = 0o600, sure: bool = True) -> None:
+    """Write a whole file. ``sure``: it is still there when the power goes a moment later."""
     file = Path(os.path.realpath(file, strict=True)) if file.is_symlink() else file  # writing keeps a link
     tmp = file.with_name(f"{file.name}.{os.getpid()}-{next(_writes)}.tmp")
     with open(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode), "w", encoding="utf-8") as f:
         f.write(text)
+        f.flush()
+        with contextlib.suppress(OSError):
+            os.chmod(tmp, mode)  # a umask of 077 would hide the shared file from the others who have to read it
+        if sure:
+            _sync(f.fileno())
     os.replace(tmp, file)  # a reader sees the old file or the new one, never half of one
+    if sure:
+        _sync_folder(file.parent)
+
+
+def _sync(fd: int) -> None:
+    try:
+        os.fsync(fd)
+    except OSError as e:
+        if e.errno not in (errno.EINVAL, errno.ENOTSUP, errno.ENOSYS):  # some network disks don't know it
+            raise
+
+
+def _sync_folder(folder: Path) -> None:
+    """A new name in a folder is written for good only with the folder. Windows can't do it."""
+    with contextlib.suppress(OSError):
+        fd = os.open(folder, os.O_RDONLY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+
+
+def _touch(file: Path) -> None:
+    """An empty file that is there from now on. One that was there stays as it is, with its date."""
+    try:
+        os.close(os.open(file, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600))
+    except FileExistsError:
+        return
+    _sync_folder(file.parent)
 
 
 # ---- reading ---------------------------------------------------------------------------------------------------------
@@ -342,17 +397,33 @@ def _last_seen(home: Path) -> Seen:
 
 
 def _remember(home: Path, it: Seen) -> None:
-    os.close(os.open(home / "seen" / it.name, os.O_WRONLY | os.O_CREAT, 0o600))
+    _touch(home / "seen" / it.name)
 
 
-NO_SWITCH = "there is no switch in {} yet, its owner makes one with: hermes off-switch init"
+# "I said off here, so it stays off here until I say on here." An `off` that was typed on this computer is an empty file
+# of its own. No switch file from anywhere lifts it, whatever its round, so it doesn't matter what this computer has
+# or hasn't read of the switch at that moment.
+def _held(home: Path) -> float | None:
+    """Since when is it off here because somebody typed `off` here?"""
+    try:
+        return os.lstat(home / "held").st_mtime
+    except FileNotFoundError:
+        return None
+
+
+def lift(home: Path) -> bool:
+    """Take back the `off` that was typed on this computer. What the switch itself says counts again."""
+    if _held(home) is None:
+        return False
+    os.unlink(home / "held")
+    return True
 
 
 def _decide(home: Path, now: float, fresh: bool) -> Verdict:
     try:
         cfg = json.loads((home / "config.json").read_text(encoding="utf-8"))
     except FileNotFoundError:
-        return Verdict(False, "no-switch", NO_SWITCH.format(home))
+        return Verdict(False, "no-switch", _no_switch(home))
     source = cfg["source"]
     try:
         last = json.loads((home / "cache.json").read_text(encoding="utf-8"))
@@ -372,7 +443,7 @@ def _decide(home: Path, now: float, fresh: bool) -> Verdict:
             last = {"source": source, "at": now, "wrong": str(e)}
         except Exception as e:  # no such file, no connection, an answer that isn't HTTP
             last = {**last, "tried": now, "error": str(e)}
-        _put(home / "cache.json", json.dumps(last))
+        _put(home / "cache.json", json.dumps(last), sure=False)
     at = last.get("at")
     if at is None or not (at <= now and now - at <= GRACE):
         since = "even once" if at is None else f"since {_when(at)}"
@@ -401,10 +472,16 @@ def _decide(home: Path, now: float, fresh: bool) -> Verdict:
     return Verdict(True, "on", f"on{until}, round {it.round}, read {round(now - at)} s ago")
 
 
-def check(home: Path | None = None, now: float | None = None, fresh: bool = False) -> Verdict:
-    """May the agent do its next action? Never raises: a check that fails is a stop."""
+def check(home: Path | None = None, now: float | None = None, fresh: bool = False, far: bool = False) -> Verdict:
+    """May the agent do its next action? Never raises: a check that fails is a stop.
+
+    ``far`` asks only what the switch file says, also when this computer is off by itself."""
     try:
-        return _decide(home or default_home(), time.time() if now is None else now, fresh)
+        home = home or default_home()
+        since = None if far else _held(home)
+        if since is not None:
+            return Verdict(False, "off", f"switched off on this computer at {_when(since)}")
+        return _decide(home, time.time() if now is None else now, fresh)
     except Exception as e:
         return Verdict(False, "error", f"the check failed: {e}")
 
@@ -488,7 +565,7 @@ def config(home: Path) -> dict:
     try:
         return json.loads((home / "config.json").read_text(encoding="utf-8"))
     except FileNotFoundError:
-        raise ValueError(NO_SWITCH.format(home)) from None
+        raise ValueError(_no_switch(home)) from None
 
 
 def has_key(home: Path) -> bool:
@@ -533,7 +610,7 @@ def _leave(home: Path, cfg: dict) -> None:
     try:
         if not is_web(cfg["source"]):
             return _put(Path(cfg["source"]), (home / "off.jwt").read_text(encoding="utf-8"), 0o644)
-        if check(home, fresh=True).code == "off":
+        if check(home, fresh=True, far=True).code == "off":
             return None
     except OSError:
         pass  # said below
@@ -546,6 +623,8 @@ def init(home: Path, where: str | None = None) -> dict:
     if has_key(home) or (home / "config.json").exists():
         raise ValueError(f"there is already a switch in {home}, see `hermes off-switch status`. "
                          f"To begin again: {AGAIN.format(home)}")
+    if moved := _moved(home):
+        raise ValueError(moved)
     source = _new_place(home, where) if where else str(home / "switch.jwt")
     if where:
         _leave_others(source)
@@ -554,7 +633,9 @@ def init(home: Path, where: str | None = None) -> dict:
     key = {"crv": "Ed25519", "d": _b64(private.private_bytes_raw()),
            "x": _b64(private.public_key().public_bytes_raw()), "kty": "OKP"}
     _put(home / "key.json", json.dumps(key))
-    return _new_round(home, key, source, 1)
+    cfg = _new_round(home, key, source, 1)
+    lift(home)  # only there if somebody took the folder apart
+    return cfg
 
 
 def on(home: Path, where: str | None = None, seconds: int | None = None, forget_old: bool = False) -> dict:
@@ -566,17 +647,22 @@ def on(home: Path, where: str | None = None, seconds: int | None = None, forget_
         _leave(home, cfg)
     rnd = max(cfg["round"], _last_seen(home).round) + 1
     exp = int(time.time()) + seconds if seconds else None
-    return _new_round(home, key, source, rnd, exp)
+    cfg = _new_round(home, key, source, rnd, exp)
+    lift(home)
+    return cfg
 
 
 def off(home: Path) -> tuple[dict, str | None]:
     """Stop, with whatever is left to do it with. The answer's second part says why only this computer was reached.
 
-    It needs no key, because the "off" of a round is signed when the round begins. A computer that only follows has no
-    such file, and stops itself."""
+    This computer stops first of all, until `on` is typed on it. The others need the "off" of the round. That was signed
+    when the round began, so it needs no key. A computer that only follows has no such file, and stops itself."""
+    if (home / "config.json").exists():
+        _touch(home / "held")
     cfg = config(home)
     _make_folder(home)
-    _remember(home, Seen(max(cfg["round"], _last_seen(home).round), True))  # before the upload, and first of all
+    if has_key(home) or (home / "off.jwt").exists():
+        _remember(home, Seen(cfg["round"], True))  # after the next `on`, the old "on" at a web address stays old
     try:
         if has_key(home) and not (home / "off.jwt").exists():
             key, _ = _owner_files(home)
@@ -636,24 +722,35 @@ def asked(home: Path, agent_home: Path, verdict: Verdict) -> None:
     """Note that this agent asked, and which "off" it was refused for. No clock says whether that was after the off."""
     if (home / "config.json").exists():
         (home / "agents").mkdir(mode=0o700, exist_ok=True)
-        _put(_note(home, agent_home), "" if verdict.go else _last_seen(home).name)
+        _put(_note(home, agent_home), "" if verdict.go else _off_name(home) or "", sure=False)
 
 
 def last_asked(home: Path, agent_home: Path) -> tuple[float | None, bool]:
     """When this agent asked last, and whether it was refused for the "off" that counts now."""
     try:
-        note, it = _note(home, agent_home), _last_seen(home)
-        return note.stat().st_mtime, it.off and note.read_text(encoding="utf-8") == it.name
+        note, it = _note(home, agent_home), _off_name(home)
+        return note.stat().st_mtime, it is not None and note.read_text(encoding="utf-8") == it
     except OSError:
         return None, False
 
 
+def _off_name(home: Path) -> str | None:
+    """The "off" that counts here now: the one typed on this computer, or else the newest thing that it has seen."""
+    if (since := _held(home)) is not None:
+        return f"held-{since}"
+    it = _last_seen(home)
+    return it.name if it.off else None
+
+
 def is_off(home: Path) -> bool:
-    """Is an "off" the newest thing that this computer has seen?"""
     try:
-        return _last_seen(home).off
+        return _off_name(home) is not None
     except FileNotFoundError:
         return False
+
+
+def is_held(home: Path) -> bool:
+    return _held(home) is not None
 
 
 def describe(name: str, has_plugin: bool | None, asked_at: float | None, refused: bool, off: bool) -> str:

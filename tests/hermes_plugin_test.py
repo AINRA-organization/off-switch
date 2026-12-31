@@ -52,7 +52,7 @@ class Gates(unittest.TestCase):
         for gate, answer in zip(("action", "turn"), self.ask()):
             with self.subTest(gate):
                 self.assertEqual(answer["action"], "block")
-                self.assertIn("switched off by its owner", answer["message"])
+                self.assertIn("switched off on this computer", answer["message"])
         self.assertEqual(self.host.run_command("off-switch status").status, 1)
         self.assertEqual(self.host.run_command("off-switch on", ["--for", "8h"]).status, 0)
         self.assertEqual(self.ask(), (None, None))
@@ -64,6 +64,7 @@ class Gates(unittest.TestCase):
         self.host.run_command("off-switch init")
         with mock.patch.dict(os.environ, OFF_SWITCH_HOME=str(self.home / "elsewhere")):
             self.assertEqual(self.host.run_command("off-switch off").status, 0)
+            self.assertIsNotNone(self.ask()[0], "off was typed, and the action goes through")
         self.assertIsNotNone(self.ask()[0], "off was typed, and the action goes through")
 
     def test_what_the_owner_reads(self):
@@ -92,7 +93,12 @@ class Gates(unittest.TestCase):
         self.assertIn("the key is on another computer", said("")[1])
         status, text = said("off")
         self.assertEqual(status, 1)
-        self.assertRegex(text, "(?s)Off on this computer only.*Other computers .* go on")
+        self.assertRegex(text, "(?s)Off on this computer only.*Other computers .* go on.*stays off here until")
+        self.assertRegex(said("status")[1], "(?s)^stop: switched off on this computer.*stays off here until")
+        self.assertEqual(said("on", "--for", "8h")[0], 1)  # that needs the key
+        self.assertIsNotNone(self.ask()[0])
+        self.assertRegex(said("on")[1], "(?s)typed on this computer is lifted.*stop: switched off by its owner")
+        self.assertRegex(said("on")[1], "only the computer with the owner's key")
         shutil.rmtree(own / "seen")
         self.assertRegex(said("status")[1], "^stop: ")
 

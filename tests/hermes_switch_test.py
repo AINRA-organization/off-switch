@@ -118,7 +118,10 @@ class Rules(unittest.TestCase):
     def setUp(self):
         self.dir = Path(tempfile.mkdtemp(prefix="off-switch-"))
         self.addCleanup(shutil.rmtree, self.dir, True)
-        self.h = self.dir / "home"
+        self.h = self.dir / ".off-switch"
+        env = os.environ | {"HOME": str(self.dir), "USERPROFILE": str(self.dir)}
+        env.pop("OFF_SWITCH_HOME", None)
+        self.enterContext(mock.patch.dict(os.environ, env, clear=True))
 
     def site(self, host="127.0.0.1"):
         s = Site(host)
@@ -147,8 +150,14 @@ class Rules(unittest.TestCase):
     def test_off_stops(self):
         sw.init(self.h)
         self.goes()
-        sw.off(self.h)
+        shutil.copy(self.h / "off.jwt", self.h / "switch.jwt")
         self.assertRegex(self.stops("off"), r"switched off by its owner \(first seen here \d{4}-")
+        sw.on(self.h)
+        self.goes()
+        sw.off(self.h)
+        self.assertRegex(self.stops("off"), r"switched off on this computer at \d{4}-")
+        sw.on(self.h)
+        self.goes()
 
     def test_wrong_signature_stops_at_once(self):
         sw.init(self.h)
@@ -262,7 +271,9 @@ class Rules(unittest.TestCase):
         s.body = self.text("switch.jwt")
         self.goes(now=T)
         sw.off(self.h)
-        self.stops("older", now=T + 1)
+        self.stops("off", now=T + 1)
+        sw.on(self.h)
+        self.stops("older", now=T + 32)  # the address still has the "on" of the round that was switched off
 
     def test_silent_address_ends(self):
         s = self.site()
@@ -280,7 +291,7 @@ class Rules(unittest.TestCase):
 
     def test_after_an_off_a_slow_address_holds_nobody_up(self):
         sw.init(self.h, raw(drip))
-        sw.off(self.h)
+        sw._remember(self.h, sw.Seen(1, True))  # it came from the address
         start = time.monotonic()
         self.assertFalse(sw.check(self.h).go)
         self.assertLess(time.monotonic() - start, 2)
@@ -587,14 +598,98 @@ class Rules(unittest.TestCase):
         self.assertIn("computer with the key", sw.off(far)[1])  # it stops itself, and says that the others go on
         self.assertFalse(sw.check(far).go)
         self.assertTrue(sw.check(also).go)
-        sw.on(self.h)
-        self.assertTrue(sw.check(far).go)  # the owner's next on counts there too
+        self.assertTrue(sw.lift(far))
+        self.assertTrue(sw.check(far).go)
         (self.h / "key.json").unlink()
         self.assertIsNone(sw.off(self.h)[1])
         for home in (self.h, far, also):
             self.assertEqual(sw.check(home).code, "off")
         with self.assertRaisesRegex(ValueError, "If it is lost"):
             sw.on(self.h)
+
+    def test_off_typed_here_stays_until_on_is_typed_here(self):
+        # The computer that follows has read nothing of what the owner did in between.
+        s, place = self.site(), self.dir / "shared.jwt"
+        cases = [(w, b) for w in (str(place), s.url) for b in ((), ("on",), ("off", "on"))]
+        for i, (where, between) in enumerate(cases):
+            with self.subTest(where=where, between=between):
+                owner, far = self.dir / f"owner{i}", self.dir / f"far{i}"
+                s.body = ""
+                place.unlink(missing_ok=True)
+
+                def upload():
+                    s.body = (owner / "switch.jwt").read_text() if sw.is_web(where) else ""
+
+                cfg = sw.init(owner, where)
+                upload()
+                sw.follow(far, cfg["source"], cfg["key"], cfg["round"])
+                self.assertTrue(sw.check(far, now=T).go)
+                for act in between:
+                    getattr(sw, act)(owner)
+                    upload()
+                sw.off(far)
+                for later in (1, 31, 400):
+                    self.assertEqual(sw.check(far, now=T + later).code, "off")
+                sw.off(owner)
+                sw.on(owner)
+                upload()
+                sw.follow(far, cfg["source"], cfg["key"], cfg["round"])  # and this isn't an on either
+                self.assertEqual(sw.check(far, now=T + 800).code, "off")
+                self.assertTrue(sw.lift(far))
+                self.assertTrue(sw.check(far, now=T + 900).go)
+                self.assertFalse(sw.lift(far))
+
+    def test_a_web_address_that_does_not_say_off_yet_is_not_left(self):
+        s = self.site()
+        sw.init(self.h, s.url)
+        s.body = self.text("switch.jwt")
+        self.goes()
+        sw.off(self.h)  # not uploaded
+        with self.assertRaisesRegex(ValueError, "--forget-old"):
+            sw.on(self.h, str(self.dir / "b.jwt"))
+        self.stops("off")
+
+    def test_no_variable_names_another_folder(self):
+        old = self.dir / "elsewhere"
+        sw.init(old)
+        with mock.patch.dict(os.environ, OFF_SWITCH_HOME=str(old)):
+            self.assertEqual(sw.default_home(), self.h)
+            why = self.stops("no-switch")
+            for act in (sw.init, sw.off, sw.on):
+                with self.assertRaisesRegex(ValueError, "Move the folder"):
+                    act(self.h)
+        self.assertIn(f"Move the folder to {self.h}, then type: ", why)
+        shutil.move(old, self.h)  # what the sentence says
+        sw.on(self.h, why.split("--at ")[1].split(" ")[0], forget_old=True)
+        self.goes()
+
+    @unittest.skipIf(os.name == "nt", "Windows has no umask")
+    def test_others_can_read_the_shared_file_whatever_the_umask(self):
+        before = os.umask(0o077)
+        self.addCleanup(os.umask, before)
+        place = self.dir / "shared.jwt"
+        sw.init(self.h, str(place))
+        self.assertEqual((place.stat().st_mode & 0o777, (self.h / "key.json").stat().st_mode & 0o777), (0o644, 0o600))
+
+    def test_what_the_owner_did_is_on_the_disk_before_it_has_its_name(self):
+        synced, renamed, real = set(), [], (os.fsync, os.replace)
+
+        def fsync(fd):
+            synced.add(os.fstat(fd).st_ino)
+            real[0](fd)
+
+        def replace(a, b):
+            renamed.append((Path(b).name, os.stat(a).st_ino in synced))
+            real[1](a, b)
+
+        with mock.patch.object(sw.os, "fsync", fsync), mock.patch.object(sw.os, "replace", replace):
+            sw.init(self.h, str(self.dir / "s.jwt"))
+            sw.off(self.h)
+        self.assertEqual({n for n, _ in renamed}, {"key.json", "config.json", "off.jwt", "s.jwt"})
+        self.assertTrue(all(ok for _, ok in renamed), renamed)
+        if os.name != "nt":
+            for folder in (self.h, self.h / "seen", self.dir):  # the names too, with "held" in the first
+                self.assertIn(folder.stat().st_ino, synced)
 
     def test_off_stops_this_computer_whatever_is_missing(self):
         folder = self.dir / "folder"
@@ -612,7 +707,7 @@ class Rules(unittest.TestCase):
         self.goes()
         shutil.rmtree(folder)
         self.assertIn("can't be written", sw.off(self.h)[1])
-        self.stops("older")
+        self.stops("off")
 
     def test_off_before_init_says_what_to_do(self):
         for act in (sw.off, sw.on):
@@ -692,8 +787,7 @@ class Rules(unittest.TestCase):
     def test_key_stays(self):
         s = self.site()
         sw.init(self.h, s.url)
-        with mock.patch.dict(os.environ, OFF_SWITCH_HOME=str(self.h)):
-            sw.check()
+        sw.check()
         self.assertEqual((self.h / "key.json").stat().st_mode & 0o777, 0o600)
         key = self.key()
         self.assertTrue(s.asked)
@@ -729,14 +823,13 @@ class Rules(unittest.TestCase):
     @unittest.skipUnless(shutil.which("node"), "needs Node")
     def test_both_programs_read_each_others_files(self):
         def node(*args):
-            env = os.environ | {"OFF_SWITCH_HOME": str(self.h)}
             command = ["node", KIT / "node/off-switch.mjs", *args]
-            return subprocess.run(command, env=env, capture_output=True, text=True)
+            return subprocess.run(command, capture_output=True, text=True)
 
         node("init")
         self.goes()
         sw.off(self.h)  # Python's off with Node's key and file
-        self.assertIn("switched off by its owner", node("check").stdout)
+        self.assertIn("switched off on this computer", node("check").stdout)
         sw.on(self.h)
         self.assertEqual(node("check").returncode, 0)
         node("off")

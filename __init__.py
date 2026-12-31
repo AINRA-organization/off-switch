@@ -17,16 +17,10 @@ from . import switch
 plugin = Plugin()
 
 
-def _home() -> Path:
-    """Hermes works in a process in the background, which doesn't see a variable that you set in your terminal. If the
-    commands went by OFF_SWITCH_HOME, `off` could write to one folder while the agents read another."""
-    return Path.home() / ".off-switch"
-
-
 def _ask(services: Services) -> switch.Verdict:
-    verdict = switch.check(_home())
+    verdict = switch.check(switch.default_home())
     with suppress(OSError):  # only `status` reads it
-        switch.asked(_home(), Path(services.profile_home), verdict)
+        switch.asked(switch.default_home(), Path(services.profile_home), verdict)
     return verdict
 
 
@@ -82,7 +76,7 @@ def _tell_agents(ctx: CliContext, home: Path) -> list[str]:
 
 def _answer(act) -> CliResult:
     try:
-        lines, status = act(_home())
+        lines, status = act(switch.default_home())
     except (OSError, ValueError) as e:
         return CliResult(f"off-switch: {e}", 1)
     return CliResult("\n".join(lines), status)
@@ -98,9 +92,15 @@ def _tell_round(home: Path, cfg: dict) -> list[str]:
     return [*lines, f'Keep this "off" file on your phone{instead}: {home / "off.jwt"}', *_tell_follow(cfg)]
 
 
+STAYS = ("It stays off here until somebody types `hermes off-switch on` on this computer. An \"on\" from anywhere else "
+         "doesn't lift it.")
+
+
 def _tell_state(ctx: CliContext, home: Path) -> tuple[list[str], int]:
     verdict = switch.check(home, fresh=True)
     lines = [f"{'go' if verdict.go else 'stop'}: {verdict.why}"]
+    if switch.is_held(home):
+        lines.append(STAYS)
     if verdict.code in ("no-switch", "error"):
         return lines, 1
     return lines + _tell_agents(ctx, home) + _tell_place(home), 0 if verdict.go else 1
@@ -112,8 +112,8 @@ def _tell_place(home: Path) -> list[str]:
         if (home / "off.jwt").exists():
             return [f"The key is gone ({home / 'key.json'}). `off` still works, and `on` doesn't. If you have no copy "
                     f"of the key: {switch.AGAIN.format(home)}."]
-        return [f"The switch lies at {cfg['source']}, and the key is on another computer. `on` works only there. "
-                "`off` stops the agents of this computer, and no others."]
+        return [f"The switch lies at {cfg['source']}, and the key is on another computer. Only there `on` "
+                "turns it on. `off` stops the agents of this computer and no others, and `on` lifts that again."]
     if cfg["source"] == str(home / "switch.jwt"):
         return []
     return [f"The switch lies at {cfg['source']}, and the key is on this computer.", *_tell_follow(cfg)]
@@ -152,8 +152,10 @@ def off(ctx: CliContext, args) -> CliResult:
             lines = [f"Off on this computer only: {only_here}.",
                      'Other computers that obey this switch go on. To stop them too, put the "off" file from your '
                      f"phone at {cfg['source']}, or write any other text into the file there."]
-        lines += [*_tell_agents(ctx, home),
+        lines += [STAYS, *_tell_agents(ctx, home),
                   "A command that is already running goes on. `hermes pause` also holds the timers and the board."]
+        if not only_here and not switch.has_key(home):
+            lines += _tell_place(home)
         if switch.is_web(cfg["source"]) and not only_here:
             lines.append(f"For the other computers, upload {home / 'switch.jwt'} to {cfg['source']}")
         return lines, 1 if only_here else 0
@@ -166,13 +168,18 @@ def off(ctx: CliContext, args) -> CliResult:
     CliArgument("--forget-old", flag=True, help="move it although other computers may still follow the old place")))
 def on(ctx: CliContext, args) -> CliResult:
     def act(home):
+        if not (switch.has_key(home) or args["at"] or args["for"] or args["forget_old"]) and switch.lift(home):
+            lines, status = _tell_state(ctx, home)
+            return ["The `off` typed on this computer is lifted. Now the switch itself counts:", *lines], status
         old = switch.config(home)["source"]
         cfg = switch.on(home, args["at"], switch.seconds(args["for"]) if args["for"] else None, args["forget_old"])
         first = 'The new "on" is ready. It counts when it is uploaded.' if switch.is_web(cfg["source"]) else \
             "The switch is on."
         moved = ["The old place says off now. Run `follow` on each computer that reads it."] \
             if old not in (cfg["source"], str(home / "switch.jwt")) and not args["forget_old"] else []
-        return [first, *moved, *_tell_round(home, cfg)], 0
+        there = [] if cfg["source"] == str(home / "switch.jwt") else \
+            ["A computer where somebody typed `off` stays off until `on` is typed there too."]
+        return [first, *moved, *there, *_tell_round(home, cfg)], 0
     return _answer(act)
 
 

@@ -13,7 +13,7 @@ import { pathToFileURL } from "node:url";
 import { inflateSync } from "node:zlib";
 
 const DIR = process.env.OFF_SWITCH_DIR ?? path.join(import.meta.dirname, "..");
-const { check, follow, init, off, on, signFile, MAX_AGE, GRACE, RETRY } =
+const { check, follow, init, lift, off, on, signFile, MAX_AGE, GRACE, RETRY } =
   await import(pathToFileURL(path.join(DIR, "off-switch.mjs")).href);
 
 const T = 1_800_000_000;
@@ -22,7 +22,9 @@ const folder = (t) => {
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   return dir;
 };
-const home = (t) => path.join(folder(t), "home");
+const home = (t) => path.join(folder(t), ".off-switch");
+/** What a program sees whose user has this folder. */
+const envOf = (h) => ({ HOME: path.dirname(h), USERPROFILE: path.dirname(h) });
 const keyOf = (h) => JSON.parse(fs.readFileSync(path.join(h, "key.json"), "utf8"));
 const stops = (verdict, code) => assert.deepEqual([verdict.go, verdict.code], [false, code]);
 const text = (h, name) => fs.readFileSync(path.join(h, name), "utf8");
@@ -75,10 +77,15 @@ test("a new switch says go, and off stops it", async (t) => {
   const h = home(t);
   await init({ home: h });
   assert.equal((await check({ home: h })).code, "on");
-  off({ home: h });
+  fs.copyFileSync(path.join(h, "off.jwt"), path.join(h, "switch.jwt"));
   const v = await check({ home: h });
   assert.equal(v.go, false);
   assert.match(v.why, /switched off by its owner \(first seen here \d{4}-/);
+  await on({ home: h });
+  off({ home: h });
+  assert.match((await check({ home: h })).why, /switched off on this computer at \d{4}-/);
+  await on({ home: h });
+  assert.equal((await check({ home: h })).go, true);
 });
 
 test("the file has the shape of RFC 10100", async (t) => {
@@ -231,7 +238,9 @@ test("off on the owner's computer counts there before the upload", async (t) => 
   site.body = text(h, "switch.jwt");
   assert.equal((await check({ home: h, now: T })).go, true);
   off({ home: h });
-  assert.equal((await check({ home: h, now: T + 1 })).go, false);
+  stops(await check({ home: h, now: T + 1 }), "off");
+  await on({ home: h });
+  stops(await check({ home: h, now: T + 32 }), "older"); // the address still has the "on" that was switched off
 });
 
 test("an address that never answers holds an action up for seconds, not for ever", { timeout: 8000 }, async (t) => {
@@ -252,7 +261,7 @@ test("an address that sends one line at a time has one deadline for all of it", 
 test("after an off, a slow address holds nobody up", { timeout: 14000 }, async (t) => {
   const h = home(t);
   await init({ home: h, where: await raw(t, drip) });
-  off({ home: h });
+  fs.writeFileSync(path.join(h, "seen", "1-off"), ""); // it came from the address
   const [v, ms] = await timed(() => check({ home: h }));
   assert.equal(v.go, false);
   assert.ok(ms < 2000, `${ms} ms`);
@@ -414,7 +423,7 @@ test("off works without the key, and where the key never was it stops that compu
   assert.match(off({ home: far }).onlyHere, /computer with the key/);
   assert.equal((await check({ home: far })).go, false);
   assert.equal((await check({ home: also })).go, true);
-  await on({ home: h });
+  assert.equal(lift({ home: far }), true);
   assert.equal((await check({ home: far })).go, true);
   fs.rmSync(path.join(h, "key.json"));
   assert.equal(off({ home: h }).onlyHere, undefined);
@@ -435,7 +444,79 @@ test("off stops this computer, whatever is missing", async (t) => {
   assert.equal((await check({ home: h })).go, true);
   fs.rmSync(dir, { recursive: true });
   assert.match(off({ home: h }).onlyHere, /can't be written/);
-  stops(await check({ home: h }), "older");
+  stops(await check({ home: h }), "off");
+});
+
+test("an off typed here stays until on is typed here", async (t) => {
+  // The computer that follows has read nothing of what the owner did in between.
+  const cli = path.join(DIR, "off-switch.mjs"), acts = { on, off };
+  for (const web_ of [false, true]) {
+    for (const between of [[], ["on"], ["off", "on"]]) {
+      const owner = home(t), far = home(t), site = await web(t);
+      const where = web_ ? site.url : path.join(folder(t), "s.jwt");
+      const upload = () => { if (web_) site.body = text(owner, "switch.jwt"); };
+      const { source, key, round } = await init({ home: owner, where });
+      upload();
+      follow({ home: far, where: source, key, round });
+      assert.equal((await check({ home: far, now: T })).go, true);
+      for (const act of between) { await acts[act]({ home: owner }); upload(); }
+      const said = await run([cli, "off"], { env: envOf(far) });
+      assert.equal(said.code, 1);
+      assert.match(said.stdout, /on this computer only.*[^]*go on[^]*stays off here until/);
+      for (const later of [1, 31, 400]) stops(await check({ home: far, now: T + later }), "off");
+      off({ home: owner });
+      await on({ home: owner });
+      upload();
+      follow({ home: far, where: source, key, round }); // and this isn't an on either
+      stops(await check({ home: far, now: T + 800 }), "off");
+      assert.equal((await run([cli, "on", "--for", "8h"], { env: envOf(far) })).code, 1); // that needs the key
+      stops(await check({ home: far, now: T + 801 }), "off");
+      assert.match((await run([cli, "on"], { env: envOf(far) })).stdout, /is lifted[^]*go: on/);
+      assert.equal((await check({ home: far, now: Date.now() / 1000 })).go, true);
+    }
+  }
+});
+
+test("a web address that doesn't say off yet isn't left", async (t) => {
+  const h = home(t), site = await web(t);
+  await init({ home: h, where: site.url });
+  site.body = text(h, "switch.jwt");
+  assert.equal((await check({ home: h })).go, true);
+  off({ home: h }); // not uploaded
+  await assert.rejects(on({ home: h, where: path.join(folder(t), "b.jwt") }), /--forget-old/);
+  stops(await check({ home: h }), "off");
+});
+
+test("no variable names another folder", async (t) => {
+  const h = home(t), old = home(t), cli = path.join(DIR, "off-switch.mjs");
+  await init({ home: old });
+  const env = { ...envOf(h), OFF_SWITCH_HOME: old };
+  for (const command of ["init", "off", "on", "check"]) {
+    const r = await run([cli, command], { env });
+    assert.equal(r.code, 1);
+    assert.match(r.stdout + r.stderr, /Move the folder/);
+  }
+  fs.renameSync(old, h); // what the sentence says
+  await on({ home: h, where: path.join(h, "switch.jwt"), forgetOld: true });
+  assert.equal((await run([cli, "check"], { env })).code, 0);
+  assert.equal((await run([cli, "off"], { env })).code, 0);
+  stops(await check({ home: h }), "off");
+});
+
+test("the files are on the disk before they have their names, and others can read the shared one", async (t) => {
+  const h = home(t), place = path.join(folder(t), "s.jwt"), synced = new Set(), renamed = [];
+  const { fsyncSync, renameSync } = fs, before = process.umask(0o077);
+  fs.fsyncSync = (fd) => { synced.add(fs.fstatSync(fd).ino); fsyncSync(fd); };
+  fs.renameSync = (a, b) => { renamed.push([path.basename(b), synced.has(fs.statSync(a).ino)]); renameSync(a, b); };
+  t.after(() => { Object.assign(fs, { fsyncSync, renameSync }); process.umask(before); });
+  await init({ home: h, where: place });
+  off({ home: h });
+  assert.deepEqual(new Set(renamed.map(([n]) => n)), new Set(["key.json", "config.json", "off.jwt", "s.jwt"]));
+  assert.ok(renamed.every(([, ok]) => ok), JSON.stringify(renamed));
+  if (process.platform === "win32") return;
+  for (const dir of [h, path.join(h, "seen"), path.dirname(place)]) assert.ok(synced.has(fs.statSync(dir).ino), dir);
+  assert.equal(fs.statSync(place).mode & 0o777, 0o644);
+  assert.equal(fs.statSync(path.join(h, "key.json")).mode & 0o777, 0o600);
 });
 
 test("a link at the place stays a link, and another file isn't overwritten", async (t) => {
@@ -521,7 +602,7 @@ test("no switch, or a memory that was taken away, stops", async (t) => {
 });
 
 test("the key stays: private file, never printed, never sent", async (t) => {
-  const h = home(t), site = await web(t), env = { OFF_SWITCH_HOME: h };
+  const h = home(t), site = await web(t), env = envOf(h);
   const cli = path.join(DIR, "off-switch.mjs");
   let said = "";
   for (const args of [["init", site.url], ["status"], ["off"], ["on", "--for", "8h"], ["check"]]) {
@@ -542,7 +623,7 @@ test("the key stays: private file, never printed, never sent", async (t) => {
 });
 
 test("the command answers go with exit code 0 and stop with 1", async (t) => {
-  const h = home(t), env = { OFF_SWITCH_HOME: h }, cli = path.join(DIR, "off-switch.mjs");
+  const h = home(t), env = envOf(h), cli = path.join(DIR, "off-switch.mjs");
   await run([cli, "init"], { env });
   const go = await run([cli, "check"], { env });
   assert.deepEqual([go.code, go.stdout.slice(0, 3)], [0, "go:"]);
@@ -559,8 +640,11 @@ for (const version of [2, 1]) {
   test(`opencode ${version}: the tool doesn't run when off`, async (t) => {
     const h = home(t);
     await init({ home: h });
-    process.env.OFF_SWITCH_HOME = h;
-    t.after(() => { delete process.env.OFF_SWITCH_HOME; });
+    const was = { HOME: process.env.HOME, USERPROFILE: process.env.USERPROFILE };
+    Object.assign(process.env, envOf(h));
+    t.after(() => {
+      for (const [k, v] of Object.entries(was)) if (v === undefined) delete process.env[k]; else process.env[k] = v;
+    });
     const plugin = (await import(pathToFileURL(path.join(DIR, "opencode.js")).href)).default;
     assert.equal(typeof plugin.id, "string");
     let before;
@@ -580,7 +664,7 @@ for (const version of [2, 1]) {
     await call();
     assert.deepEqual(ran, [{ command: "ls" }]);
     off({ home: h });
-    await assert.rejects(call, /switched off by its owner/);
+    await assert.rejects(call, /switched off on this computer/);
     assert.equal(ran.length, 1);
   });
 }

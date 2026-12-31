@@ -77,13 +77,16 @@ action:
   seconds every ten, and then it was refused. The server saw each connection closed after four to five seconds.
 - Two closed boxes shared one folder, in place of two computers. `init` was refused in the second one, `follow` worked,
   and an `off` in the first one stopped a chat in the second one. An `off` in the second one stopped only that one.
+- On a computer without the key we typed `off`, after the owner had switched off and on without this computer reading
+  it. Each new chat there was refused, also after the owner's next `off` and `on`, until we typed `on` there.
 
 We haven't tried it on a Mac or on Windows, and not with a real model.
 
 ## From your phone
 
 You need a place that your phone can write to and Hermes can read: a web address of your own, or a file in a folder
-that your devices share.
+that your devices share. **Share the folder, never the single file.** We put a new file in the place of the old one. A
+hard link, or a Docker mount of that one file, keeps the old "on" for ever.
 
 ```sh
 hermes off-switch on --at https://example.org/my-switch.jwt
@@ -107,8 +110,11 @@ To let Hermes work again, run `on` at the computer with the key, upload the new 
 
 **On other computers**, install the plugin and run `follow`, not `init`. `hermes off-switch status`, on the computer
 with the key, prints the whole line. The key isn't copied, so those computers can obey the switch and can't turn it on.
-When you type `off` on one of them, its own agents stop until your next `on`, and the command tells you that the other
-computers go on.
+
+**An `off` stays until `on` is typed on the same computer.** That holds for each computer where you type it, and an "on"
+from anywhere else doesn't lift it. On a computer without the key, `off` stops only the agents there, and the command
+says that the other computers go on. `on` lifts it there again, and then the switch itself counts: when that says "off",
+the agents stay stopped.
 
 **If you type `init` there by mistake**, with the same file or address, the command refuses and tells you about
 `follow`. A second key would write over your switch, and all your computers would stop. It can only refuse what it can
@@ -126,6 +132,7 @@ there the command wants to see your "off" first, or `--forget-old` if nobody els
 ## When it stops an agent
 
 - The file says "off", or the "on" had an end and the time is over.
+- Somebody typed `off` on this computer, and nobody has typed `on` there since.
 - What lies there isn't signed with your key, or it is for another switch. A photo, a folder or a file that is far too
   long is such a case. This stops at once.
 - The file is an "on" from before the last file this computer saw. An old "on" can't undo an "off".
@@ -144,17 +151,18 @@ can't turn anything on. So use an address you trust.
 
 ## What it touches
 
-- It reads the one file or address that you name, also once when you name it in `init` or `on --at`. The request goes to
-  that address only, never on to another one, and carries nothing about you or your work. Plain http is allowed only for
-  a server on the same computer, and no proxy is asked for that. For https it uses the proxy that your system names, if
-  there is one.
-- `off`, `status` and `follow` read which plugins are switched on in the `config.yaml` of each agent of this Hermes.
-  They show nothing else from it and change nothing.
+- It reads the one file or address that you name, and once more for `init`, `on --at`, `status`, `follow`, and an `on`
+  that lifts the `off` of one computer. The request goes to that address only, never on to another one, and carries
+  nothing about you or your work. Plain http is allowed only for a server on the same computer, and no proxy is asked
+  for that. For https it uses the proxy that your system names, if there is one.
+- `off`, `status` and `follow`, and an `on` that lifts the `off` of one computer, read which plugins are switched on in
+  the `config.yaml` of each agent of this Hermes. They show nothing else from it and change nothing.
 - `init` and `on` write to the place you name, and `on --at` writes an "off" to the old place. They refuse a place where
   somebody else's switch lies, a new place where another file lies, and every place in `~/.off-switch` but the switch
   itself.
 - It keeps the key, the switch and what it has seen in `~/.off-switch`, one folder for all agents of your user. This
-  is outside Hermes' own folder. The key file can be read by your user only and is never sent.
+  is outside Hermes' own folder, and no variable can name another one. The key file can be read by your user only and is
+  never sent. The switch at a shared place can be read by every user of the computer.
 - It has no account, no telemetry and no server of ours. It doesn't update itself and adds no packages.
 - It hooks in before each tool call (`pre_tool_call`) and before each turn (`pre_llm_call`). It never approves
   anything: when the switch is on, Hermes' own approvals go on as before.

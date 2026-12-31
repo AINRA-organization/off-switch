@@ -9,9 +9,9 @@ import path from "node:path";
 import { check, init } from "../off-switch.mjs";
 
 const dir = fs.mkdtempSync(path.join(tmpdir(), "off-switch-time-"));
-const home = path.join(dir, "home");
+const home = path.join(dir, ".off-switch");
 await init({ home });
-const env = { ...process.env, OFF_SWITCH_HOME: home };
+const env = { ...process.env, HOME: dir, USERPROFILE: dir };
 const cli = path.join(import.meta.dirname, "..", "off-switch.mjs");
 
 async function measure(what, once) {
