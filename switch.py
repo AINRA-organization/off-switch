@@ -183,7 +183,8 @@ def _behind(file: Path, mode: int) -> Path:
         try:
             text = _read_disk(real)
         except Wrong as e:
-            raise ValueError(f"{file} is a link, and nothing was written: {e}") from None
+            raise ValueError(f"{file} is a link to {real}, and nothing was written: {e}. Empty that file, or delete "
+                             "the link. Then try again") from None
         if text and not _is_switch(text):
             raise ValueError(f"{file} is a link to {real}, and that is not a switch, so nothing was written. Look at "
                              "that file. If it is yours to use, empty it. If not, delete the link. Then try again")
@@ -691,12 +692,14 @@ def _make_folder(home: Path) -> None:
 
 def _leave(home: Path, cfg: dict) -> None:
     """Before the switch moves: whoever still reads the old place must find an "off" there, or go on for ever."""
+    if not is_web(cfg["source"]) and os.path.exists(cfg["source"]):
+        _behind(Path(cfg["source"]), SHARED)  # says itself why it refuses
     try:
         if not is_web(cfg["source"]):
             return _put(Path(cfg["source"]), (home / "off.jwt").read_text(encoding="utf-8"), SHARED)
         if check(home, fresh=True, far=True).code == "off":
             return None
-    except OSError:
+    except (OSError, ValueError):
         pass  # said below
     raise ValueError(
         f'computers that follow {cfg["source"]} would go on and never see an "off" again. Switch it off first and see '
@@ -810,18 +813,21 @@ def _note(home: Path, agent_home: Path) -> Path:
 
 
 def asked(home: Path, agent_home: Path, verdict: Verdict) -> None:
-    """Note that this agent asked, and which "off" it was refused for. No clock says whether that was after the off."""
+    """Note when this agent asked, and which "off" it was refused for. No clock says whether that was after the off.
+
+    The time is in the text, because plugin 0.1 only changes the file's date, and its asking proves nothing."""
     if (home / "config.json").exists():
         (home / "agents").mkdir(mode=0o700, exist_ok=True)
-        _put(_note(home, agent_home), "" if verdict.go else _off_name(home) or "", sure=False)
+        name = "" if verdict.go else _off_name(home) or ""
+        _put(_note(home, agent_home), f"{time.time()} {name}", sure=False)
 
 
 def last_asked(home: Path, agent_home: Path) -> tuple[float | None, bool]:
     """When this agent asked last, and whether it was refused for the "off" that counts now."""
     try:
-        note, it = _note(home, agent_home), _off_name(home)
-        return note.stat().st_mtime, it is not None and note.read_text(encoding="utf-8") == it
-    except (OSError, Broken):
+        at, name = _note(home, agent_home).read_text(encoding="utf-8").split(" ")
+        return float(at), name != "" and name == _off_name(home)
+    except (OSError, ValueError):  # none, a damaged one, or one from plugin 0.1
         return None, False
 
 
@@ -851,13 +857,18 @@ def is_old(version: str) -> bool | None:
 
 
 def describe(name: str, has_plugin: bool | None, asked_at: float | None, refused: bool, off: bool,
-             version: str = "0.2") -> tuple[str, bool]:
+             version: str = "0.2", changed: float = 0) -> tuple[str, bool]:
     """What is known of one agent, in one line, and whether it stops for sure.
 
-    Plugin 0.1 doesn't. It goes by the OFF_SWITCH_HOME that Hermes was started with, which can't be seen from here."""
+    What lies on the disk doesn't say what a running Hermes has loaded. Only an agent that has asked the switch has the
+    plugin, and only if that was after the last change of its plugin or config. Plugin 0.1 doesn't stop for sure. It
+    goes by the OFF_SWITCH_HOME that Hermes was started with, which can't be seen from here."""
     line, old = _describe(name, has_plugin, asked_at, refused, off), is_old(version)
+    if has_plugin and old is False and asked_at is not None and not changed <= asked_at <= time.time():
+        return (f"  {name}: UNKNOWN, its plugin, its config or the clock has changed since it last asked the switch "
+                f"({_when(asked_at)}). If it is at work, restart it"), False
     if not has_plugin or old is False:
-        return line, bool(has_plugin)
+        return line, bool(has_plugin) and asked_at is not None
     update = f"Update it: hermes -p {name} plugins update off-switch"
     if old is None:
         return f"  {name}: WON'T STOP FOR SURE, the version of its plugin can't be read. {update}", False

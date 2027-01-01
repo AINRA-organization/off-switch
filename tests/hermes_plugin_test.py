@@ -8,6 +8,7 @@ import os
 import shutil
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -54,7 +55,7 @@ class Gates(unittest.TestCase):
         self.assertIn("hermes off-switch init", action["message"])
         self.assertEqual(self.host.run_command("off-switch init").status, 0)
         self.assertEqual(self.ask(), (None, None))
-        self.assertEqual(self.host.run_command("off-switch off").status, 0)
+        self.assertEqual(self.host.run_command("off-switch off").status, 0)  # it has asked
         for gate, answer in zip(("action", "turn"), self.ask()):
             with self.subTest(gate):
                 self.assertEqual(answer["action"], "block")
@@ -68,6 +69,7 @@ class Gates(unittest.TestCase):
     def test_commands_and_agents_read_the_same_folder(self):
         # Hermes' background process has started long ago, without the variable that this terminal has.
         self.host.run_command("off-switch init")
+        self.ask()
         with mock.patch.dict(os.environ, OFF_SWITCH_HOME=str(self.home / "elsewhere")):
             self.assertEqual(self.host.run_command("off-switch off").status, 0)
             self.assertIsNotNone(self.ask()[0], "off was typed, and the action goes through")
@@ -81,6 +83,7 @@ class Gates(unittest.TestCase):
         shared, own = self.home / "shared.jwt", self.home / ".off-switch"
         self.assertRegex(said("off")[1], "no switch in .* yet.*hermes off-switch init")
         said("init")
+        self.ask()
         self.assertNotIn("old place", said("on", "--at", str(shared))[1])  # nobody else has read the first one
         follow = f"  hermes off-switch follow {shared} "
         self.assertIn(follow, said("status")[1])
@@ -108,6 +111,43 @@ class Gates(unittest.TestCase):
         self.assertRegex(said("on")[1], "only the computer with the owner's key")
         shutil.rmtree(own / "seen")
         self.assertRegex(said("status")[1], "^stop: ")
+
+    def test_off_ends_with_0_only_when_it_is_known(self):
+        def off():
+            answer = self.host.run_command("off-switch off")
+            self.assertEqual("NOT EVERY AGENT STOPS" in answer.text, "UNKNOWN" in answer.text, answer.text)
+            return answer.status
+
+        def chat():
+            self.host.run_command("off-switch on")
+            self.ask()
+
+        agent, own = self.home / "agent", self.home / ".off-switch"
+        self.host.run_command("off-switch init")
+        self.assertEqual(off(), 1)  # copied in and enabled by hand, and no chat has loaded it yet
+        chat()
+        self.assertEqual(off(), 0)
+        for changed in ("config.yaml", "plugins/off-switch/plugin.yaml", "plugins/off-switch/switch.py"):
+            chat()
+            time.sleep(0.02)
+            file = agent / changed
+            file.touch()
+            os.utime(file, (0, 0))  # a copy may keep its old date
+            self.assertEqual(off(), 1, changed)
+        chat()
+        next((own / "agents").iterdir()).write_text("")  # plugin 0.1 in a chat that is still open leaves no time
+        self.assertEqual(off(), 1)
+        chat()
+        with mock.patch.object(plugin, "_agents", lambda ctx: {}):
+            self.assertEqual(self.host.run_command("off-switch off").status, 1)  # no agent found isn't "all stop"
+        switch.init(self.home / "elsewhere")
+        with mock.patch.dict(os.environ, OFF_SWITCH_HOME=str(self.home / "elsewhere")):
+            self.assertEqual(self.host.run_command("off-switch off").status, 1)
+        self.assertEqual(off(), 0)
+        self.host.run_command("off-switch on", ["--at", "https://127.0.0.1:9/s.jwt"])
+        answer = self.host.run_command("off-switch off")
+        self.assertIn("go on until you have uploaded", answer.text)
+        self.assertEqual(answer.status, 1)
 
     def test_status_and_off_name_an_agent_that_lost_the_plugin(self):
         # Two agents as they lie on a disk: the root and profiles/w9.

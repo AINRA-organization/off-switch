@@ -680,7 +680,7 @@ class Rules(unittest.TestCase):
         for version, said, stops in (("0.1.0", "WON'T STOP FOR SURE", False), ("unknown", "WON'T STOP", False),
                                      ("0.2.0", "last asked", True), ("0.10.0", "last asked", True),
                                      ("1.0", "last asked", True)):
-            line, stop = sw.describe("w", True, T, False, False, version)
+            line, stop = sw.describe("w", True, T - 10**8, False, False, version)
             self.assertIn(said, line)
             self.assertEqual((stop, "plugins update off-switch" in line), (stops, "asked" not in line))
 
@@ -727,11 +727,13 @@ class Rules(unittest.TestCase):
             before = real.read_bytes()
             for act in (lambda: sw.on(self.h), lambda: sw.on(self.h, str(link)), lambda: sw.on(self.h, seconds=60),
                         lambda: sw.on(self.h, str(self.dir / "new.jwt")), lambda: sw.init(self.dir / "x", str(link))):
-                with self.assertRaisesRegex(ValueError, "nothing was written|would be lost|too long"):
+                with self.assertRaisesRegex(ValueError, "nothing was written.* [Ee]mpty |would be lost|too long for a"):
                     act()
                 self.assertFalse(sw.check(self.h).go)
             self.assertEqual((link.is_symlink(), real.read_bytes()), (True, before))
             self.assertEqual(json.loads(self.text("config.json")), cfg)  # and nothing has changed here
+        with self.assertRaisesRegex(ValueError, "too long for a switch. Empty that file"):
+            sw.on(self.h)
         self.assertIn("nothing was written", str(sw.off(self.h)[1]))
         self.assertEqual((link.is_symlink(), real.read_bytes()), (True, before))
         sw.follow(self.dir / "far", str(link), cfg["key"], cfg["round"])
@@ -962,26 +964,52 @@ class Rules(unittest.TestCase):
             self.assertNotIn(key["d"], self.text(name))
 
     def test_status_says_what_it_knows_of_an_agent(self):
+        then = time.time() - 60
         for has_plugin, asked_at, refused, off, said in (
-                (False, T, False, False, "WON'T STOP"), (None, T, False, False, "UNKNOWN"),
-                (True, None, False, False, "never asked"), (True, T, False, False, "last asked"),
-                (True, T, False, True, "not since the off"), (True, T, True, True, "was refused")):
+                (False, then, False, False, "WON'T STOP"), (None, then, False, False, "UNKNOWN"),
+                (True, None, False, False, "never asked"), (True, then, False, False, "last asked"),
+                (True, then, False, True, "not since the off"), (True, then, True, True, "was refused")):
             line, stops = sw.describe("w", has_plugin, asked_at, refused, off)
             self.assertIn(said, line)
-            self.assertEqual(stops, bool(has_plugin))
+            self.assertEqual(stops, bool(has_plugin and asked_at))
+
+    def test_only_an_agent_that_is_known_to_ask_stops_for_sure(self):
+        now = time.time()
+        for asked_at, changed, said, stops in ((None, 0, "never asked", False), (now - 9, now - 20, "last asked", True),
+                                               (now - 20, now - 9, "has changed since", False),
+                                               (now + 999, now - 9, "has changed since", False)):
+            line, stop = sw.describe("w", True, asked_at, False, True, "0.2.0", changed)
+            self.assertIn(said, line)
+            self.assertEqual(stop, stops)
+        sw.init(self.h)
+        agent = self.dir / "agent"
+        (self.h / "agents").mkdir()
+        sw._note(self.h, agent).touch()  # that is how plugin 0.1 asks
+        self.assertEqual(sw.last_asked(self.h, agent), (None, False))
+
+    def test_an_old_place_that_is_gone_is_named_with_the_way_out(self):
+        real, link = self.dir / "real.jwt", self.dir / "link.jwt"
+        real.touch()
+        link.symlink_to(real)
+        sw.init(self.h, str(link))
+        real.unlink()
+        new = str(self.dir / "new.jwt")
+        with self.assertRaisesRegex(ValueError, "--forget-old"):
+            sw.on(self.h, new)
+        sw.on(self.h, new, forget_old=True)
+        self.goes()
 
     def test_no_clock_says_whether_an_agent_was_refused(self):
         sw.init(self.h)
         agent = self.dir / "agent"
         self.assertEqual((sw.last_asked(self.h, agent), sw.is_off(self.h)), ((None, False), False))
-        sw.asked(self.h, agent, sw.check(self.h))
-        note = sw._note(self.h, agent)
-        os.utime(note, (time.time() + 7200,) * 2)  # the clock was two hours ahead when it asked
+        with mock.patch.object(sw.time, "time", return_value=T + 10**9):  # the clock was far ahead when it asked
+            sw.asked(self.h, agent, sw.Verdict(True, "on", ""))
         sw.off(self.h)
         self.assertTrue(sw.is_off(self.h))
         self.assertFalse(sw.last_asked(self.h, agent)[1])
-        sw.asked(self.h, agent, sw.check(self.h))
-        os.utime(note, (T - 10**9,) * 2)  # and now it is years behind
+        with mock.patch.object(sw.time, "time", return_value=T - 10**9):  # and now it is years behind
+            sw.asked(self.h, agent, sw.check(self.h))
         self.assertEqual(sw.last_asked(self.h, agent), (T - 10**9, True))
         sw.on(self.h)
         self.goes()

@@ -76,6 +76,9 @@ same file or address, it is refused.
 computer without the key, `off` stops only the agents of your user there, and says so. `on` lifts it there again, and
 then the switch counts. Another user on the same computer counts as another computer.
 
+The code 0 of `off` means that the switch says off. It can't tell whether your tool asks the switch. With a web address
+it is 1, because other computers go on until you have uploaded the file.
+
 **If you lose the key**, `off` still works on the computer that had it, and `on` doesn't. Delete `~/.off-switch` and the
 file at the shared place, then start again with `init`.
 

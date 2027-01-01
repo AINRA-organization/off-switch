@@ -46,7 +46,8 @@ function behind(file, mode) {
   if (mode !== SHARED) return there;
   let text;
   try { text = readDisk(there); } catch (e) {
-    throw new Error(`${file} is a link, and nothing was written: ${e.message}`);
+    throw new Error(`${file} is a link to ${there}, and nothing was written: ${e.message}. Empty that file, or ` +
+      "delete the link. Then try again");
   }
   if (text !== "" && !isSwitch(text)) {
     throw new Error(`${file} is a link to ${there}, and that is not a switch, so nothing was written. Look at that ` +
@@ -626,7 +627,8 @@ async function main([command, ...args]) {
       tellTwo(home);
       if (!cfg.onlyHere && !fs.existsSync(paths(home).key)) tellPlace(home);
       if (isWeb(cfg.source) && !cfg.onlyHere) {
-        console.log(`For the others, upload ${paths(home).switch}\nto ${cfg.source}`);
+        console.log(`Other computers go on until you have uploaded ${paths(home).switch}\nto ${cfg.source}`);
+        process.exitCode = 1;
       }
       return;
     }

@@ -2,7 +2,7 @@
 """Is every rule of the Hermes plugin really tested? Takes one out at a time, in a copy, and wants its test to fail.
 
 Run: python3 tests/hermes_faults.py
-The last six need the Python of a Hermes installation and are skipped without it."""
+The last ten need the Python of a Hermes installation and are skipped without it."""
 
 import importlib.util
 import os
@@ -94,6 +94,12 @@ FAULTS = [
      RULES + "test_what_a_phone_wrote_behind_a_link_stays"),
     ("init doesn't lift an off", "switch.py", "    if is_held(home):\n        raise", "    if False:\n        raise",
      RULES + "test_init_does_not_lift_an_off"),
+    ("only who has asked stops for sure", "switch.py", "bool(has_plugin) and asked_at is not None", "bool(has_plugin)",
+     RULES + "test_only_an_agent_that_is_known_to_ask_stops_for_sure"),
+    ("asking before a change proves nothing", "switch.py", "not changed <= asked_at <= time.time()", "False",
+     RULES + "test_only_an_agent_that_is_known_to_ask_stops_for_sure"),
+    ("the way out is named", "switch.py", "    except (OSError, ValueError):\n        pass  # said",
+     "    except OSError:\n        pass  # said", RULES + "test_an_old_place_that_is_gone_is_named_with_the_way_out"),
     ("two switches are named", "switch.py", "    return old and (f", "    return None and (f",
      RULES + "test_two_switches_are_named"),
     ("a damaged file says what to do", "switch.py", "{file} is damaged. Put", "{file} is bad. Put",
@@ -122,8 +128,8 @@ FAULTS = [
      RULES + "test_off_stops_this_computer_whatever_is_missing"),
     ("the old switch's off is forgotten", "switch.py", '        (home / "off.jwt").unlink(missing_ok=True)\n', "",
      RULES + "test_a_follower_forgets_the_files_of_its_own_old_switch"),
-    ("no clock says who was refused", "switch.py", 'note.read_text(encoding="utf-8") == it',
-     "note.stat().st_mtime >= (_held(home) or 0)",
+    ("no clock says who was refused", "switch.py", "name != \"\" and name == _off_name(home)",
+     "float(at) >= (_held(home) or 0)",
      RULES + "test_no_clock_says_whether_an_agent_was_refused"),
     ("no proxy for this computer", "switch.py", "[urllib.request.ProxyHandler({})] if local", "[] if local",
      RULES + "test_no_proxy_for_this_computer"),
@@ -189,7 +195,15 @@ FAULTS = [
     ("commands and agents read one folder", "switch.py", '    return Path.home() / ".off-switch"',
      '    return Path(os.environ.get("OFF_SWITCH_HOME") or Path.home() / ".off-switch")',
      PLUGIN + "test_commands_and_agents_read_the_same_folder"),
-    ("off ends with 1 when one goes on", "__init__.py", "1 if only_here or not all_stop", "1 if only_here",
+    ("a changed plugin is seen", "__init__.py", "max(f.stat().st_mtime, f.stat().st_ctime)", "f.stat().st_mtime",
+     PLUGIN + "test_off_ends_with_0_only_when_it_is_known"),
+    ("no agent isn't all agents", "__init__.py", "bool(known) and not two", "not two",
+     PLUGIN + "test_off_ends_with_0_only_when_it_is_known"),
+    ("two switches aren't known to stop", "__init__.py", "bool(known) and not two", "bool(known)",
+     PLUGIN + "test_off_ends_with_0_only_when_it_is_known"),
+    ("an upload that waits isn't done", "__init__.py", 'switch.is_web(cfg["source"]) or not all_stop', "not all_stop",
+     PLUGIN + "test_off_ends_with_0_only_when_it_is_known"),
+    ("off ends with 1 when one goes on", "__init__.py", 'or not all_stop else 0', "else 0",
      PLUGIN + "test_status_and_off_name_an_agent_that_lost_the_plugin"),
     ("off says who won't stop", "__init__.py", 'lines += [STAYS, *agents,', 'lines += [STAYS,',
      PLUGIN + "test_status_and_off_name_an_agent_that_lost_the_plugin"),

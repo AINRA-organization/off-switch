@@ -542,13 +542,14 @@ test("what a phone wrote behind a link stays", async (t) => {
     const before = fs.readFileSync(real);
     for (const act of [() => on({ home: h }), () => on({ home: h, where: link }), () => on({ home: h, seconds: 60 }),
       () => on({ home: h, where: path.join(folder(t), "new.jwt") }), () => init({ home: home(t), where: link })]) {
-      await assert.rejects(act, /nothing was written|would be lost|too long/);
+      await assert.rejects(act, /nothing was written.* [Ee]mpty |would be lost|too long/);
       assert.equal((await check({ home: h })).go, false);
     }
     same(before);
     assert.equal(text(h, "config.json"), config); // and nothing has changed here
   }
   const before = fs.readFileSync(real);
+  await assert.rejects(on({ home: h }), /too long for a switch. Empty that file/);
   assert.match(off({ home: h }).onlyHere, /nothing was written/);
   follow({ home: home(t), where: link, key, round });
   same(before);
@@ -614,6 +615,14 @@ test("a web address that doesn't say off yet isn't left", async (t) => {
   off({ home: h }); // not uploaded
   await assert.rejects(on({ home: h, where: path.join(folder(t), "b.jwt") }), /--forget-old/);
   stops(await check({ home: h }), "off");
+});
+
+test("with a web address off ends with 1, because the others go on until the upload", async (t) => {
+  const h = home(t), site = await web(t), cli = path.join(DIR, "off-switch.mjs");
+  await init({ home: h, where: site.url });
+  const said = await run([cli, "off"], { env: envOf(h) });
+  assert.match(said.stdout, /go on until you have uploaded/);
+  assert.equal(said.code, 1);
 });
 
 test("no variable names another folder", async (t) => {

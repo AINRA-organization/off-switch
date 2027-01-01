@@ -71,19 +71,27 @@ def _version(agent_home: Path, plugin_id: str) -> str:
         return "unknown"
 
 
+def _changed(agent_home: Path, plugin_id: str) -> float:
+    """When the agent's config or its copy of this plugin changed last. A copied file may keep an old date, but the
+    system's own date for it (ctime) is new."""
+    files = [agent_home / "config.yaml", *(agent_home / "plugins" / plugin_id / name for name in
+                                           ("plugin.yaml", "__init__.py", "switch.py"))]
+    return max((max(f.stat().st_mtime, f.stat().st_ctime) for f in files if f.exists()), default=0)
+
+
 def _tell_agents(ctx: CliContext, home: Path) -> tuple[list[str], bool]:
     """A line for each agent, and whether all of them stop."""
     off, agents = switch.is_off(home), _agents(ctx)
     has = {name: _has_plugin(folder, ctx.plugin_id) for name, folder in agents.items()}
     lines = ["The agents of this Hermes:"]
     two = switch.elsewhere(home)
-    known = [switch.describe(n, has[n], *switch.last_asked(home, folder), off, _version(folder, ctx.plugin_id))
-             for n, folder in agents.items()]
+    known = [switch.describe(n, has[n], *switch.last_asked(home, folder), off, _version(folder, ctx.plugin_id),
+                             _changed(folder, ctx.plugin_id)) for n, folder in agents.items()]
     lines += [line for line, _ in known]
     if False in has.values():
         lines.append("To give an agent the switch: "
                      "hermes -p <agent> plugins install AINRA-organization/off-switch --enable")
-    return lines + ([two] if two else []), all(stops for _, stops in known)
+    return lines + ([two] if two else []), bool(known) and not two and all(stops for _, stops in known)
 
 
 def _answer(act) -> CliResult:
@@ -171,10 +179,11 @@ def off(ctx: CliContext, args) -> CliResult:
         if not only_here and not switch.has_key(home):
             lines += _tell_place(home)
         if switch.is_web(cfg["source"]) and not only_here:
-            lines.append(f"For the other computers, upload {home / 'switch.jwt'} to {cfg['source']}")
+            lines.append(f"Other computers go on until you have uploaded {home / 'switch.jwt'} to {cfg['source']}")
         if not all_stop:
             lines.insert(1, "NOT EVERY AGENT STOPS FOR SURE, see below.")
-        return lines, 1 if only_here or not all_stop else 0
+        # 0 only when it is known that everybody stops
+        return lines, 1 if only_here or switch.is_web(cfg["source"]) or not all_stop else 0
     return _answer(act)
 
 

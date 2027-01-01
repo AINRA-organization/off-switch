@@ -56,6 +56,8 @@ const FAULTS = [
     "behind a link stays"],
   ["a refused on has changed nothing", CORE, "if (!isWeb(source)) behind(source, SHARED);", "", "behind a link stays"],
   ["init doesn't lift an off", CORE, "if (held(home)) {", "if (false) {", "init doesn't lift"],
+  ["an upload that waits isn't done", CORE, "to ${cfg.source}`);\n        process.exitCode = 1;", "to ${cfg.source}`);",
+    "with a web address off"],
   ["a damaged file says what to do", CORE, "if (good(data)) return", "if (true) return", "damaged and missing"],
   ["two switches are named", CORE, "if (elsewhere(home)) console", "if (false) console", "damaged and missing"],
   ["off says who goes on", CORE, `onlyHere: 'the "off" file`, `x: 'the "off" file`, "off works without"],

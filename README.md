@@ -26,7 +26,9 @@ that. **Between `install` and `init` everything is refused**, and the refusal sa
 hermes chat -q "Run the command date twenty times, one call at a time, and wait five seconds after each."
 ```
 
-`hermes off-switch status` then says that the agent was refused. Type `hermes off-switch on` afterwards.
+`hermes off-switch status` then says that the agent was refused. Type `hermes off-switch on` afterwards. Until an agent
+has had its first chat with the plugin, `off` calls it UNKNOWN and ends with the code 1, because it can't know yet
+whether that agent has loaded it.
 
 ## What it can't do
 
@@ -35,10 +37,13 @@ hermes chat -q "Run the command date twenty times, one call at a time, and wait 
   computer (`follow`, below).
 - A command that is already running goes on, also one that the agent started in the background.
 - A timer job that only runs a script (`--no-agent`) has no agent in it, so nothing asks the switch.
-- Hermes loads plugins for each agent separately. **An agent without this plugin doesn't stop.** `off` and `status`
-  list all agents of this Hermes, and say for each one whether its config has the plugin and when it last asked the
-  switch. Where it is missing: `hermes -p <agent> plugins install AINRA-organization/off-switch --enable`. An agent
-  that you make with `--clone` gets it by itself. `off` ends with the code 1 when an agent won't stop for sure.
+- Hermes loads plugins for each agent separately. **An agent without this plugin doesn't stop.** `off` and `status` list
+  all agents of this Hermes, and say for each one whether its config has the plugin and when it last asked the switch.
+  Where it is missing: `hermes -p <agent> plugins install AINRA-organization/off-switch --enable`. An agent that you
+  make with `--clone` gets it by itself. `off` ends with the code 0 only when each agent has asked the switch since its
+  plugin and config last changed, and no other computer waits for an upload. It can't tell two chats of one agent apart:
+  a chat that was open before the plugin, and hasn't loaded it, goes on unseen when a newer one has asked. It doesn't
+  know the agents of other computers either.
 - **Don't count on an agent that still has plugin 0.1.** It goes on when Hermes was started with `OFF_SWITCH_HOME`, or
   after an "on" from another computer that has a copy of your key. `off` and `status` name it. To update it:
   `hermes -p <agent> plugins update off-switch`.
@@ -188,7 +193,7 @@ first, the agents stay stopped.
 - `tests/` has the tests. `python3 -m unittest tests/hermes_switch_test.py` runs the rules, and `python3
   tests/hermes_faults.py` takes each rule out once and checks that a test notices. `tests/cases.json` lists what may
   lie at the place of a switch, with the one answer that Python and Node must both give. `tests/hermes_plugin_test.py`
-  and six of the faults need a Hermes installation, so the CI skips them.
+  and ten of the faults need a Hermes installation, so the CI skips them.
 - Security reports: see [SECURITY.md](SECURITY.md). The licence is Apache-2.0 or MIT, as you prefer.
 
 The file has the format of RFC 10100 (Token Status List). AINRA, the project this comes from, gives AI agents a
